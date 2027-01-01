@@ -37,10 +37,10 @@ if (-not (Have clang) -or -not $msvc) {
 $bin = "$env:LOCALAPPDATA\Programs\Blood\bin"
 if (Test-Path "$bin\blood.exe") { $env:PATH = "$bin;$env:PATH" }
 if (-not (Have blood) -or ((& blood --version) -notmatch [regex]::Escape($blood))) {
-    $installer = Join-Path $env:TEMP 'blood-install.ps1'
-    Invoke-WebRequest -UseBasicParsing -OutFile $installer `
+    $bloodSetup = Join-Path $env:TEMP 'blood-install.ps1'
+    Invoke-WebRequest -UseBasicParsing -OutFile $bloodSetup `
         "https://raw.githubusercontent.com/anomalyco/blood/v$blood/tools/install/install.ps1"
-    & $installer -Version $blood
+    & $bloodSetup -Version $blood
     $env:PATH = "$bin;$env:PATH"
 }
 
