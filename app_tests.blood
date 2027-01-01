@@ -1,0 +1,239 @@
+namespace exqel
+
+const SCREEN: Seen = Seen { w: 1180, h: 720 }
+
+fn fresh() -> State { State.new("t.exqel", Book.new(), Settings {}) }
+
+fn tap(mut s: State, key: ui.KeyIn) -> Effect {
+    update(mut s, .Key { key, cmd: false, shift: false, alt: false, seen: SCREEN })
+}
+
+fn ctrl(mut s: State, ch: u32) -> Effect {
+    update(mut s, .Key { key: .Char { ch }, cmd: true, shift: false, alt: false, seen: SCREEN })
+}
+
+fn ctrl_shift(mut s: State, ch: u32) -> Effect {
+    update(mut s, .Key { key: .Char { ch }, cmd: true, shift: true, alt: false, seen: SCREEN })
+}
+
+fn chord(mut s: State, key: ui.KeyIn, cmd: bool, shift: bool) -> Effect {
+    update(mut s, .Key { key, cmd, shift, alt: false, seen: SCREEN })
+}
+
+fn type_text(mut s: State, text: str) {
+    for ch in text.chars() {
+        let u: u32 = ch
+        let _ = tap(mut s, if u == 32 { .Space } else { .Char { ch: u } })
+    }
+}
+
+fn enter(mut s: State, text: str) {
+    type_text(mut s, text)
+    let _ = tap(mut s, .Enter)
+}
+
+fn shown(s: State, r: u64, c: u64) -> str {
+    match s.shown.get_view(cell_id(r, c)) {
+        .Some(x) => x.text.clone()
+        .None => ""
+    }
+}
+
+fn goto(mut s: State, r: u64, c: u64) {
+    let _ = update(mut s, .Click { r, c, extend: false, edit: false, seen: SCREEN })
+}
+
+test "typing, formulas, copy with shifted references, undo and redo" {
+    let s = fresh()
+    enter(mut s, "12")
+    enter(mut s, "30")
+    enter(mut s, "=СУММ(A1:A2)")
+    assert shown(s, 2, 0) == "42"
+    goto(mut s, 2, 0)
+    assert ctrl(mut s, 'c') == .PutClipboard
+    assert s.clip_text == "42\n"
+    goto(mut s, 2, 1)
+    assert ctrl(mut s, 'v') == .GetClipboard
+    s.paste(.Some("42\r\n"))
+    assert s.book.sheet.raw(2, 1) == "=СУММ(B1:B2)"
+    let _ = ctrl(mut s, 'z')
+    assert s.book.sheet.raw(2, 1) == ""
+    let _ = ctrl(mut s, 'y')
+    assert s.book.sheet.raw(2, 1) == "=СУММ(B1:B2)"
+    // Text from another program arrives as plain cells.
+    goto(mut s, 5, 0)
+    s.paste(.Some("a\tb\nc\td\n"))
+    assert shown(s, 6, 1) == "d"
+}
+
+test "russian shortcuts, formats and styles" {
+    let s = fresh()
+    enter(mut s, "1234.5")
+    goto(mut s, 0, 0)
+    let _ = ctrl_shift(mut s, '1')
+    assert shown(s, 0, 0) == "1 234.50"
+    let _ = ctrl_shift(mut s, '$')
+    assert shown(s, 0, 0) == "1 234.50 ₽"
+    let _ = ctrl_shift(mut s, '5')
+    assert shown(s, 0, 0) == "123450.00%"
+    let _ = ctrl_shift(mut s, '~')
+    assert shown(s, 0, 0) == "1234.5"
+    // Ctrl+И is Ctrl+B on the Russian layout.
+    let _ = ctrl(mut s, 'и')
+    assert s.book.sheet.style(0, 0) & BOLD != 0
+    let _ = ctrl(mut s, 'b')
+    assert s.book.sheet.style(0, 0) & BOLD == 0
+}
+
+test "editing in the cell moves a caret and F4 pins a reference" {
+    let s = fresh()
+    type_text(mut s, "=A1")
+    let _ = tap(mut s, .F { n: 4 })
+    assert s.draft == "=$$A$$1"
+    let _ = tap(mut s, .F { n: 2 })
+    let _ = tap(mut s, .Home)
+    let _ = tap(mut s, .Right)
+    let _ = tap(mut s, .Delete)
+    assert s.draft == "=A$$1"
+    let _ = tap(mut s, .End)
+    let _ = tap(mut s, .Backspace)
+    type_text(mut s, "2")
+    assert s.draft == "=A$$2"
+    let _ = tap(mut s, .Escape)
+    assert !s.editing && s.book.sheet.raw(0, 0) == ""
+}
+
+test "jumping, selecting and filling the selection" {
+    let s = fresh()
+    for i in 0..5u64 { enter(mut s, "$i") }
+    goto(mut s, 0, 0)
+    let _ = chord(mut s, .Down, true, false)
+    assert s.r == 4
+    let _ = chord(mut s, .Down, true, false)
+    assert s.r == ROWS - 1
+    let _ = chord(mut s, .Home, true, false)
+    assert s.r == 0 && s.c == 0
+    let _ = chord(mut s, .Right, false, true)
+    let _ = chord(mut s, .Down, false, true)
+    type_text(mut s, "7")
+    let _ = chord(mut s, .Enter, true, false)
+    assert shown(s, 1, 1) == "7" && shown(s, 0, 0) == "7"
+    let _ = chord(mut s, .Space, true, false)
+    assert s.selection().2 == ROWS - 1
+    let _ = chord(mut s, .Space, false, true)
+    assert s.selection().3 == COLS - 1
+}
+
+test "enter after tabs returns to the first column" {
+    let s = fresh()
+    type_text(mut s, "a")
+    let _ = tap(mut s, .Tab)
+    type_text(mut s, "b")
+    let _ = tap(mut s, .Tab)
+    enter(mut s, "c")
+    assert s.r == 1 && s.c == 0
+}
+
+test "inserting and deleting rows renumbers formulas" {
+    let s = fresh()
+    enter(mut s, "1")
+    enter(mut s, "2")
+    enter(mut s, "3")
+    enter(mut s, "=СУММ(A1:A3)")
+    goto(mut s, 1, 0)
+    let _ = ctrl(mut s, '=')
+    assert s.book.sheet.raw(4, 0) == "=СУММ(A1:A4)"
+    let _ = ctrl(mut s, '-')
+    assert s.book.sheet.raw(3, 0) == "=СУММ(A1:A3)"
+    let _ = ctrl(mut s, '-')
+    assert s.book.sheet.raw(2, 0) == "=СУММ(A1:A2)"
+    assert shown(s, 2, 0) == "4"
+}
+
+test "sort, find, replace and go to" {
+    let s = fresh()
+    enter(mut s, "груша")
+    enter(mut s, "5")
+    enter(mut s, "абрикос")
+    enter(mut s, "2")
+    goto(mut s, 0, 0)
+    let _ = chord(mut s, .Down, true, true)
+    let _ = update(mut s, .Do { cmd: .SortUp, seen: SCREEN })
+    assert shown(s, 0, 0) == "2" && shown(s, 1, 0) == "5" && shown(s, 2, 0) == "абрикос"
+    let _ = ctrl(mut s, 'f')
+    type_text(mut s, "ГРУША")
+    let _ = tap(mut s, .Enter)
+    assert s.r == 3
+    let _ = tap(mut s, .Escape)
+    let _ = ctrl(mut s, 'h')
+    s.query = "груша"
+    s.other = "слива"
+    let _ = tap(mut s, .Enter)
+    assert shown(s, 3, 0) == "слива"
+    let _ = tap(mut s, .Escape)
+    let _ = ctrl(mut s, 'g')
+    type_text(mut s, "c7")
+    let _ = tap(mut s, .Enter)
+    assert s.r == 6 && s.c == 2 && s.panel == .Closed
+}
+
+test "options: enter direction, manual calculation, themes and their file" {
+    let s = fresh()
+    assert update(mut s, .Set { what: .Theme, seen: SCREEN }) == .SaveSettings
+    assert !s.settings.dark
+    let _ = update(mut s, .Set { what: .EnterDir, seen: SCREEN })
+    let _ = update(mut s, .Set { what: .AutoCalc, seen: SCREEN })
+    enter(mut s, "=2+2")
+    assert s.r == 0 && s.c == 1 && s.stale
+    let _ = tap(mut s, .F { n: 9 })
+    assert shown(s, 0, 0) == "4"
+    assert Settings.parse(s.settings.to_text()) == s.settings
+    assert Settings.parse("zoom=9999\nnonsense\n").zoom == 200
+}
+
+test "a workbook keeps styles and widths, csv keeps formulas" {
+    let b = Book.new()
+    b.sheet.set(0, 0, "a,\"b\"")
+    b.sheet.set(3, 2, "=1+1")
+    b.sheet.set_style(3, 2, BOLD | with_field(0, FILL, 2))
+    b.widths[1] = 200
+    let back = decode(encode(b, "x.exqel"), "x.exqel") ?? Book.new()
+    assert back.sheet.raw(0, 0) == "a,\"b\"" && back.sheet.style(3, 2) == b.sheet.style(3, 2)
+    assert back.widths[1] == 200
+    let plain = decode(encode(b, "x.CSV"), "x.CSV") ?? Book.new()
+    assert plain.sheet.raw(3, 2) == "=1+1" && plain.sheet.style(3, 2) == 0
+}
+
+test "unsaved work survives a restart and saving clears the copy" {
+    provide { std.sys.MemFs } {
+        let first = open_state("t.exqel", Settings {})
+        assert first.is_some()
+        if move first is .Some(s) {
+            enter(mut s, "7")
+            autosave(mut s)
+        }
+        let second = open_state("t.exqel", Settings {})
+        if move second is .Some(s) {
+            assert s.dirty() && s.book.sheet.raw(0, 0) == "7"
+            save(mut s, "t.exqel")
+            assert !s.dirty()
+        }
+        assert !std.sys.Fs.exists("t.exqel.autosave")?
+    }
+}
+
+fn deliver(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = update(mut s, msg)
+    move cmds
+}
+
+test "keys reach the window and a click selects a cell" {
+    let s = fresh()
+    let w = ui.Scene.open<Msg>(8192, 1180.0, 720.0)
+    let sh = ui.FakeShell {}
+    for key in [ui.KeyIn.Char { ch: 'h' }, .Char { ch: 'i' }, .Enter] {
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, ui.Input.Key { key }, draw, deliver)
+    }
+    assert shown(s, 0, 0) == "hi"
+}

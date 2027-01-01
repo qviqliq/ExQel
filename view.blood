@@ -1,0 +1,463 @@
+namespace exqel
+
+const ROW_H: f32 = 26.0
+const HEAD_W: f32 = 48.0
+const TOOLS_H: f32 = 72.0
+const BAR_H: f32 = 30.0
+const STATUS_H: f32 = 28.0
+
+/// What fits in the window: whole rows and columns, and the sizes of cells in points.
+@derive(Copy)
+pub struct Layout {
+    pub rows: u64
+    pub cols: u64
+    pub row_h: f32
+    pub head_w: f32
+    pub zoom: f32
+}
+
+fn panel_height(p: Panel) -> f32 {
+    match p {
+        .Closed => 0.0
+        .Options | .Format => 72.0
+        _ => 36.0
+    }
+}
+
+pub fn layout(s: State, seen: Seen) -> Layout {
+    let zoom = s.settings.zoom.to_f32() / 100.0
+    let row_h = std.f32.round(ROW_H * zoom)
+    let head_w: f32 = if s.settings.headings { std.f32.round(HEAD_W * zoom) } else { 0.0 }
+    let chrome: f32 = (if s.settings.toolbar { TOOLS_H } else { 0.0 })
+        + (if s.settings.formula_bar { BAR_H } else { 0.0 })
+        + (if s.settings.status_bar { STATUS_H } else { 0.0 })
+        + (if s.settings.headings { row_h } else { 0.0 })
+        + panel_height(s.panel)
+    let fit = std.f32.max(1.0, (seen.h.to_f32() - chrome) / row_h)
+    let rows = std.num.min(fit.to_u64(), ROWS)
+    let room = seen.w.to_f32() - head_w
+    let cols: u64 = 0
+    let used: f32 = 0.0
+    for c in s.left..COLS {
+        used += std.f32.round(s.book.widths[c].to_f32() * zoom)
+        if used > room { break }
+        cols += 1
+    }
+    Layout { rows, cols: std.num.max(cols, 1), row_h, head_w, zoom }
+}
+
+/// Scrolls just far enough to show the active cell.
+pub fn State.follow(mut s: State, seen: Seen) {
+    let view = layout(s, seen)
+    if s.r < s.top { s.top = s.r }
+    if s.r >= s.top + view.rows { s.top = s.r + 1 - view.rows }
+    if s.c < s.left { s.left = s.c }
+    while s.c >= s.left + layout(s, seen).cols && s.left < s.c { s.left += 1 }
+}
+
+/// The colours of one theme.
+@derive(Copy)
+pub struct Palette {
+    bg: u32
+    panel: u32
+    line: u32
+    ink: u32
+    dim: u32
+    accent: u32
+    picked: u32
+    bad: u32
+}
+
+pub fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette { bg: 0x17171A, panel: 0x222227, line: 0x34343C, ink: 0xE8E8EC, dim: 0x9A9AA6, accent: 0x0E8A45, picked: 0x14372A, bad: 0xFF6B6B }
+    } else {
+        Palette { bg: 0xFFFFFF, panel: 0xF2F2F4, line: 0xD4D4DA, ink: 0x1A1A1E, dim: 0x5E5E68, accent: 0x107C41, picked: 0xD8F1E2, bad: 0xC0101C }
+    }
+}
+
+/// Cell fills 1..6, soft enough for the text of either theme.
+fn fill_color(i: u32, dark: bool) -> u32 {
+    match i {
+        1 => if dark { 0x5A1E24 } else { 0xFFC9CE }
+        2 => if dark { 0x5A4A12 } else { 0xFFF0A8 }
+        3 => if dark { 0x1E4A2A } else { 0xC9EFD2 }
+        4 => if dark { 0x1C3A5E } else { 0xCFE3FF }
+        5 => if dark { 0x43275C } else { 0xE6D4FA }
+        _ => if dark { 0x45454E } else { 0xDCDCE2 }
+    }
+}
+
+fn ink_color(i: u32, dark: bool) -> u32 {
+    match i {
+        1 => if dark { 0xFF7A7A } else { 0xC00000 }
+        2 => if dark { 0xFFD24D } else { 0x8A6100 }
+        3 => if dark { 0x6BE38C } else { 0x11702F }
+        4 => if dark { 0x7FB4FF } else { 0x0B4FB3 }
+        5 => if dark { 0xD0A0FF } else { 0x6B21A8 }
+        _ => if dark { 0x9A9AA6 } else { 0x6B6B73 }
+    }
+}
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+fn box(w: f32, h: f32, style: ui.StyleId) -> ui.Box {
+    ui.Box { w: .Fixed(w), h: .Fixed(h), style }
+}
+
+fn framed(mut v: ui.View<Msg>, bg: u32, ink: u32, edge: u32, width: f32, font: ui.Font) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(bg))
+        color: .Some(rgb(ink))
+        border: .Some(rgb(edge))
+        border_w: width
+        pad: ui.Insets.xy(5.0, 2.0)
+        font
+        clip_children: true
+    })
+}
+
+/// Text takes neither font nor colour from the box around it, so every label names both: that is
+/// also what lets the theme change while the window is open.
+fn text_look(mut v: ui.View<Msg>, ink: u32, font: ui.Font) -> ui.StyleId {
+    v.style(ui.Style { font, color: .Some(rgb(ink)) })
+}
+
+fn say(mut v: ui.View<Msg>, text: str, ink: u32) {
+    let look = text_look(mut v, ink, ui.Font.body())
+    v.label_styled(text, look)
+}
+
+fn flat(mut v: ui.View<Msg>, bg: u32, ink: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(bg)), color: .Some(rgb(ink)) })
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let seen = Seen { w: v.width().to_u64().to_u32(), h: v.height().to_u64().to_u32() }
+    bind_keys(mut v, seen)
+    let view = layout(s, seen)
+    let p = palette(s.settings.dark)
+    let root = flat(mut v, p.bg, p.ink)
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        if s.settings.toolbar { toolbar(mut v, p, seen) }
+        if s.panel != .Closed { panel(s, mut v, p, seen) }
+        if s.settings.formula_bar { formula_bar(s, mut v, p) }
+        grid(s, mut v, p, view, seen)
+        v.spacer("rest", .Fill, .Fill)
+        if s.settings.status_bar { status(s, mut v, p, seen) }
+    }
+}
+
+fn button_look(mut v: ui.View<Msg>, p: Palette, on: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(if on { p.picked } else { p.panel }))
+        hover_bg: .Some(rgb(p.picked))
+        color: .Some(rgb(p.ink))
+        border: .Some(rgb(p.line))
+        border_w: 1.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        radius: 5.0
+    })
+}
+
+fn tool(mut v: ui.View<Msg>, p: Palette, label: str, cmd: Cmd, seen: Seen) {
+    let look = button_look(mut v, p, false)
+    v.button_styled(label, label, look, .Do { cmd, seen })
+}
+
+fn strip(mut v: ui.View<Msg>, key: str, bg: ui.StyleId, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed(36.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: bg }) { mut v => body(mut v) }
+}
+
+fn toolbar(mut v: ui.View<Msg>, p: Palette, seen: Seen) {
+    let bar = flat(mut v, p.panel, p.ink)
+    strip(mut v, "tools", bar) { mut v =>
+        tool(mut v, p, "Новый", .New, seen)
+        tool(mut v, p, "Открыть", .Open, seen)
+        tool(mut v, p, "Сохранить", .Save, seen)
+        tool(mut v, p, "Отменить", .Undo, seen)
+        tool(mut v, p, "Вернуть", .Redo, seen)
+        tool(mut v, p, "Копировать", .CopyCells, seen)
+        tool(mut v, p, "Вставить", .Paste, seen)
+        tool(mut v, p, "Найти", .Find, seen)
+        let look = button_look(mut v, p, false)
+        v.button_styled("theme", "Тема", look, .Set { what: .Theme, seen })
+        tool(mut v, p, "Параметры", .Options, seen)
+    }
+    strip(mut v, "formats", bar) { mut v =>
+        tool(mut v, p, "Ж", .Bold, seen)
+        tool(mut v, p, "Ч", .Underline, seen)
+        tool(mut v, p, "Слева", .AlignLeft, seen)
+        tool(mut v, p, "Центр", .AlignCenter, seen)
+        tool(mut v, p, "Справа", .AlignRight, seen)
+        tool(mut v, p, "Формат", .FormatPanel, seen)
+        tool(mut v, p, "Заливка", .FillColor, seen)
+        tool(mut v, p, "Цвет", .InkColor, seen)
+        tool(mut v, p, "А→Я", .SortUp, seen)
+        tool(mut v, p, "Я→А", .SortDown, seen)
+        tool(mut v, p, "Σ Сумма", .AutoSum, seen)
+    }
+}
+
+fn switch(mut v: ui.View<Msg>, p: Palette, label: str, what: Option_, on: bool, seen: Seen) {
+    let look = button_look(mut v, p, on)
+    v.button_styled(label, label, look, .Set { what, seen })
+}
+
+fn yes(b: bool) -> str { if b { "вкл" } else { "выкл" } }
+
+fn input(s: State, mut v: ui.View<Msg>, p: Palette, other: bool, seen: Seen) {
+    let here = s.on_other == other
+    let look = framed(mut v, p.bg, p.ink, if here { p.accent } else { p.line }, 1.0, ui.Font.body())
+    let text = if other { s.other.clone() } else { s.query.clone() }
+    v.col(if other { "other" } else { "query" }, box(220.0, 26.0, look)) { mut v =>
+        say(mut v, if here { "$text▏" } else { move text }, p.ink)
+    }
+    v.on_click(.Field { other, seen })
+}
+
+fn panel(s: State, mut v: ui.View<Msg>, p: Palette, seen: Seen) {
+    let bar = flat(mut v, p.panel, p.ink)
+    let st = s.settings
+    match s.panel {
+        .Closed => {}
+        .Options => {
+            strip(mut v, "options", bar) { mut v =>
+                switch(mut v, p, if st.dark { "Тема: тёмная" } else { "Тема: светлая" }, .Theme, false, seen)
+                switch(mut v, p, "Масштаб −", .ZoomOut, false, seen)
+                say(mut v, "${st.zoom}%", p.ink)
+                switch(mut v, p, "Масштаб +", .ZoomIn, false, seen)
+                switch(mut v, p, "Сетка: ${yes(st.grid)}", .Grid, st.grid, seen)
+                switch(mut v, p, "Заголовки: ${yes(st.headings)}", .Headings, st.headings, seen)
+                switch(mut v, p, "Строка формул: ${yes(st.formula_bar)}", .FormulaBar, st.formula_bar, seen)
+            }
+            strip(mut v, "options2", bar) { mut v =>
+                switch(mut v, p, "Строка состояния: ${yes(st.status_bar)}", .StatusBar, st.status_bar, seen)
+                switch(mut v, p, "Панель: ${yes(st.toolbar)}", .Toolbar, st.toolbar, seen)
+                let way = match st.enter { 0 => "вниз", 1 => "вправо", 2 => "вверх", 3 => "влево", _ => "на месте" }
+                switch(mut v, p, "Enter: $way", .EnterDir, false, seen)
+                switch(mut v, p, "Автосохранение: ${yes(st.autosave)}", .Autosave, st.autosave, seen)
+                switch(mut v, p, "Формулы: ${yes(st.show_formulas)}", .ShowFormulas, st.show_formulas, seen)
+                switch(mut v, p, "Автопересчёт: ${yes(st.auto_calc)}", .AutoCalc, st.auto_calc, seen)
+            }
+        }
+        .Format => {
+            strip(mut v, "format", bar) { mut v =>
+                tool(mut v, p, "Общий", .General, seen)
+                tool(mut v, p, "0,00", .Number, seen)
+                tool(mut v, p, "1 000", .Thousands, seen)
+                tool(mut v, p, "Процент", .Percent, seen)
+                tool(mut v, p, "Рубли", .Money, seen)
+                tool(mut v, p, "1E+0", .Science, seen)
+                tool(mut v, p, "Знаки +", .MoreDecimals, seen)
+                tool(mut v, p, "Знаки −", .LessDecimals, seen)
+                tool(mut v, p, "Зачеркнуть", .Strike, seen)
+            }
+            strip(mut v, "format2", bar) { mut v =>
+                tool(mut v, p, "Вставить строки", .Insert, seen)
+                tool(mut v, p, "Удалить строки", .Remove, seen)
+                tool(mut v, p, "Вставить столбцы", .InsertCols, seen)
+                tool(mut v, p, "Удалить столбцы", .RemoveCols, seen)
+                tool(mut v, p, "Шире", .Wider, seen)
+                tool(mut v, p, "Уже", .Narrower, seen)
+            }
+        }
+        _ => {
+            let title = match s.panel {
+                .Find => "Найти"
+                .Replace => "Заменить"
+                .Goto => "Перейти к ячейке"
+                .SaveAs => "Сохранить как"
+                _ => "Открыть файл"
+            }
+            strip(mut v, "ask", bar) { mut v =>
+                say(mut v, title, p.ink)
+                input(s, mut v, p, false, seen)
+                if s.panel == .Replace {
+                    say(mut v, "на", p.ink)
+                    input(s, mut v, p, true, seen)
+                    tool(mut v, p, "Заменить всё", .ReplaceAll, seen)
+                } else {
+                    tool(mut v, p, "OK", .Submit, seen)
+                }
+                tool(mut v, p, "Закрыть", .Escape, seen)
+            }
+        }
+    }
+}
+
+fn edited(s: State) -> str { "${s.draft[0..s.caret]}▏${s.draft[s.caret..s.draft.len()]}" }
+
+fn formula_bar(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let name = framed(mut v, p.panel, p.ink, p.line, 1.0, ui.Font.body())
+    let text = framed(mut v, p.bg, p.ink, if s.editing { p.accent } else { p.line }, 1.0, ui.Font.body())
+    v.row("bar", ui.Box { h: .Fixed(BAR_H) }) { mut v =>
+        v.col("name", box(96.0, BAR_H, name)) { mut v => say(mut v, cell_name(s.r, s.c), p.ink) }
+        v.col("text", ui.Box { h: .Fixed(BAR_H), style: text }) { mut v =>
+            say(mut v, if s.editing { edited(s) } else { s.book.sheet.raw(s.r, s.c) }, p.ink)
+        }
+    }
+}
+
+fn grid(s: State, mut v: ui.View<Msg>, p: Palette, view: Layout, seen: Seen) {
+    let (t, l, b, rt) = s.selection()
+    let size = std.f32.round(13.0 * view.zoom)
+    let plain_font = ui.Font.sized(size, ui.FACE_REGULAR)
+    let bold_font = ui.Font.sized(size, ui.FACE_BOLD)
+    let edge: f32 = if s.settings.grid { 0.5 } else { 0.0 }
+    let head = framed(mut v, p.panel, p.dim, p.line, 0.5, plain_font)
+    let head_on = framed(mut v, p.picked, p.ink, p.line, 0.5, plain_font)
+    let plain = framed(mut v, p.bg, p.ink, p.line, edge, plain_font)
+    let plain_text = text_look(mut v, p.ink, plain_font)
+    let bold_text = text_look(mut v, p.ink, bold_font)
+    let head_text = text_look(mut v, p.dim, plain_font)
+    // One column past the last whole one, so the window has no empty strip.
+    let last_c = std.num.min(s.left + view.cols + 1, COLS)
+    let last_r = std.num.min(s.top + view.rows, ROWS)
+    v.col("grid", ui.Box {}) { mut v =>
+        if s.settings.headings {
+            v.row("letters", ui.Box { h: .Fixed(view.row_h) }) { mut v =>
+                v.col("corner", box(view.head_w, view.row_h, head)) { mut v => v.label_styled("", head_text) }
+                v.on_click(.Do { cmd: .SelectAll, seen })
+                for c in s.left..last_c {
+                    let w = std.f32.round(s.book.widths[c].to_f32() * view.zoom)
+                    v.col_ix(c, ui.Box { w: .Fixed(w), h: .Fixed(view.row_h), align: .Center, style: if c >= l && c <= rt { head_on } else { head } }) { mut v =>
+                        v.label_styled(col_name(c), head_text)
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+                        .Send(.Heading { column: true, index: c, extend: ev.mods.shift, seen })
+                    }
+                }
+            }
+        }
+        for r in s.top..last_r {
+            v.row_ix(r, ui.Box { h: .Fixed(view.row_h) }) { mut v =>
+                if s.settings.headings {
+                    v.col("n", box(view.head_w, view.row_h, if r >= t && r <= b { head_on } else { head })) { mut v =>
+                        v.label_styled("${r + 1}", head_text)
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+                        .Send(.Heading { column: false, index: r, extend: ev.mods.shift, seen })
+                    }
+                }
+                for c in s.left..last_c {
+                    let id = cell_id(r, c)
+                    let here = r == s.r && c == s.c
+                    let picked = r >= t && r <= b && c >= l && c <= rt
+                    let style = s.book.sheet.styles.get_cloned(id) ?? 0
+                    let text = ""
+                    let number = false
+                    let failed = false
+                    if here && s.editing {
+                        text = edited(s)
+                    } else if s.settings.show_formulas {
+                        text = s.book.sheet.raw(r, c)
+                    } else if s.shown.get_view(id) is .Some(shown) {
+                        text = shown.text.clone()
+                        number = shown.number.is_some()
+                        failed = shown.failed
+                    }
+                    let look = if !here && !picked && !failed && style == 0 {
+                        plain
+                    } else {
+                        let filled = field(style, FILL)
+                        let colored = field(style, INK)
+                        let bg = if picked && !here { p.picked } else if filled > 0 { fill_color(filled, s.settings.dark) } else { p.bg }
+                        let ink = if failed { p.bad } else if colored > 0 { ink_color(colored, s.settings.dark) } else { p.ink }
+                        let font = if style & BOLD != 0 { bold_font } else { plain_font }
+                        if here {
+                            framed(mut v, bg, ink, p.accent, 2.0, font)
+                        } else {
+                            framed(mut v, bg, ink, p.line, edge, font)
+                        }
+                    }
+                    let side: ui.Align = match field(style, ALIGN) {
+                        1 => .Start
+                        2 => .Center
+                        3 => .End
+                        _ => if number { .End } else { .Start }
+                    }
+                    let colored = field(style, INK)
+                    let w = std.f32.round(s.book.widths[c].to_f32() * view.zoom)
+                    let lined = style & (UNDERLINE | STRIKE) != 0 && !text.is_empty()
+                    v.col_ix(c, ui.Box { w: .Fixed(w), h: .Fixed(view.row_h), align: side, style: look }) { mut v =>
+                        let face = if style & BOLD != 0 { bold_text } else { plain_text }
+                        if colored > 0 || failed {
+                            let tint = if failed { p.bad } else { ink_color(colored, s.settings.dark) }
+                            let tinted = text_look(mut v, tint, if style & BOLD != 0 { bold_font } else { plain_font })
+                            v.label_styled(text, tinted)
+                        } else {
+                            v.label_styled(text, face)
+                        }
+                        if lined {
+                            // The toolkit draws no text decoration, so a thin bar stands in.
+                            let bar = flat(mut v, p.ink, p.ink)
+                            v.rect("u", box(w - 10.0, 1.0, bar))
+                        }
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+                        if ev.kind is .Down { button, clicks } && button is .Left {
+                            .Send(.Click { r, c, extend: ev.mods.shift, edit: clicks > 1, seen })
+                        } else {
+                            .Pass
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        if ev.kind is .Wheel { dx, dy, .. } {
+            if ev.mods.cmd {
+                // Ctrl+wheel zooms, as in Excel.
+                .Send(.Set { what: if dy < 0.0 { .ZoomIn } else { .ZoomOut }, seen })
+            } else if ev.mods.shift {
+                .Send(.Scroll { dr: 0, dc: wheel_steps(dy), seen })
+            } else {
+                .Send(.Scroll { dr: wheel_steps(dy), dc: wheel_steps(dx), seen })
+            }
+        } else {
+            .Pass
+        }
+    }
+}
+
+fn wheel_steps(d: f32) -> i64 {
+    if d > 0.5 { 1 + (d / 40.0).to_i64() } else if d < -0.5 { -1 + (d / 40.0).to_i64() } else { 0 }
+}
+
+/// Count, sum, average and range of the numbers selected.
+pub fn summary(s: State) -> str {
+    let (t, l, b, rt) = s.selection()
+    if t == b && l == rt { return "" }
+    let total = 0.0
+    let low = 0.0
+    let high = 0.0
+    let n: u64 = 0
+    // Only filled cells are visited, however large the selection is.
+    for id in s.shown.keys_view() {
+        let r = id / COLS
+        let c = id % COLS
+        if r < t || r > b || c < l || c > rt { continue }
+        if s.shown.get_view(id) is .Some(shown) && shown.number is .Some(x) {
+            low = if n == 0 { x } else { std.f64.min(low, x) }
+            high = if n == 0 { x } else { std.f64.max(high, x) }
+            total += x
+            n += 1
+        }
+    }
+    if n == 0 { return "" }
+    "Чисел: $n   Сумма: ${format_num(total)}   Среднее: ${format_num(total / n.to_f64())}   Мин: ${format_num(low)}   Макс: ${format_num(high)}"
+}
+
+fn status(s: State, mut v: ui.View<Msg>, p: Palette, seen: Seen) {
+    let bar = flat(mut v, p.accent, 0xFFFFFF)
+    v.row("status", ui.Box { h: .Fixed(STATUS_H), gap: 18.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: bar }) { mut v =>
+        say(mut v, "ExQel — ${s.path}${if s.dirty() { " ●" } else { "" }}", 0xFFFFFF)
+        if s.stale { say(mut v, "F9 — пересчитать", 0xFFFFFF) }
+        say(mut v, s.note.clone(), 0xFFFFFF)
+        v.spacer("push", .Fill, .Hug)
+        say(mut v, summary(s), 0xFFFFFF)
+        say(mut v, "${s.settings.zoom}%", 0xFFFFFF)
+    }
+}

@@ -1,0 +1,53 @@
+namespace exqel
+
+/// The sheet as CSV. Formulas are written as typed, so they survive a reopen.
+pub fn to_csv(s: Sheet) -> str {
+    let last_row: u64 = 0
+    let last_col: u64 = 0
+    for id in s.cells.keys_view() {
+        last_row = std.num.max(last_row, id / COLS + 1)
+        last_col = std.num.max(last_col, id % COLS + 1)
+    }
+    let out = std.bytes.Bytes.new()
+    for r in 0..last_row {
+        for c in 0..last_col {
+            if c > 0 { out.push_byte(',') }
+            let bytes = std.bytes.of_str(s.raw(r, c))
+            csv.write_field(mut out, bytes.view_of(), csv.Options.rfc4180())
+        }
+        out.push_byte('\n')
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Reads CSV into a sheet. Fails rather than drop cells that do not fit.
+pub fn from_csv(text: str) -> Option<Sheet> {
+    let s = Sheet.new()
+    let bytes = std.bytes.of_str(text)
+    let data = bytes.view_of()
+    // Excel in a Russian locale separates with `;`.
+    let first = text.lines()
+    let semi = first.len() > 0 && first[0].contains(";") && !first[0].contains(",")
+    let opts = if semi { csv.Options { delimiter: ';' } } else { csv.Options.rfc4180() }
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    let r: u64 = 0
+    loop {
+        let row = match try cur.next_record(data, opts, mut rec) {
+            .Ok(row) => row
+            .Err(_) => return .None
+        }
+        if row is .None { break }
+        for c in 0..rec.len() {
+            let cell = match try std.text.from_utf8_slice(rec.field(c)) {
+                .Ok(cell) => cell
+                .Err(_) => return .None
+            }
+            if cell.is_empty() { continue }
+            if r >= ROWS || c >= COLS { return .None }
+            s.set(r, c, move cell)
+        }
+        r += 1
+    }
+    .Some(move s)
+}

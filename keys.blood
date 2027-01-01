@@ -1,0 +1,165 @@
+namespace exqel
+
+/// The Latin letter or digit on the same key: Russian layout and shifted punctuation.
+pub fn chord_char(ch: u32) -> u32 {
+    let russian = "йцукенгшщзфывапролдячсмить"
+    let latin = "qwertyuiopasdfghjklzxcvbnm"
+    let i: u64 = 0
+    for c in russian.chars() {
+        let u: u32 = c
+        if u == ch { return latin.byte(i).to_u32() }
+        i += 1
+    }
+    match ch {
+        '~' => '`'
+        'ё' => '`'
+        '!' => '1'
+        '@' => '2'
+        '#' => '3'
+        '$' => '4'
+        '%' => '5'
+        '^' => '6'
+        '+' => '='
+        '_' => '-'
+        ':' => ';'
+        'ж' => ';'
+        '"' => '\''
+        'э' => '\''
+        _ => ch
+    }
+}
+
+fn ctrl_command(ch: u32, shift: bool) -> Option<Cmd> {
+    let c: Cmd = match chord_char(ch) {
+        'n' => .New
+        'o' => .Open
+        's' => if shift { .SaveAs } else { .Save }
+        'w' => .Close
+        'z' => if shift { .Redo } else { .Undo }
+        'y' => .Redo
+        'c' => .CopyCells
+        'x' => .Cut
+        'v' => .Paste
+        'd' => .FillDown
+        'r' => .FillRight
+        'a' => .SelectAll
+        'f' => .Find
+        'h' => .Replace
+        'g' => .Goto
+        'b' => .Bold
+        'u' => .Underline
+        '`' => if shift { .General } else { return .None }
+        '1' => if shift { .Thousands } else { .FormatPanel }
+        '2' => if shift { return .None } else { .Bold }
+        '4' => if shift { .Money } else { .Underline }
+        '5' => if shift { .Percent } else { .Strike }
+        '6' => if shift { .Science } else { return .None }
+        ';' => if shift { .Time } else { .Date }
+        '\'' => .CopyAbove
+        '=' => .Insert
+        '-' => .Remove
+        _ => return .None
+    }
+    .Some(c)
+}
+
+fn run(mut s: State, cmd: Cmd, seen: Seen) -> Effect {
+    command(mut s, cmd, seen)
+}
+
+fn option(mut s: State, what: Option_, seen: Seen) -> Effect {
+    update(mut s, .Set { what, seen })
+}
+
+/// Every keyboard shortcut is decided here.
+fn press(mut s: State, key: ui.KeyIn, cmd: bool, shift: bool, alt: bool, seen: Seen) -> Effect {
+    let view = layout(s, seen)
+    let page = std.num.max(view.rows, 2).to_i64() - 1
+    let across = std.num.max(view.cols, 2).to_i64() - 1
+    let (dr, dc): (i64, i64) = match key {
+        .Up => (-1, 0)
+        .Down => (1, 0)
+        .Left => (0, -1)
+        .Right => (0, 1)
+        _ => (0, 0)
+    }
+    if dr != 0 || dc != 0 {
+        if s.panel != .Closed { return .Nothing }
+        if s.editing && s.deep {
+            if dc < 0 { s.caret = char_before(s.draft, s.caret) }
+            if dc > 0 { s.caret = char_after(s.draft, s.caret) }
+            return .Nothing
+        }
+        s.commit()
+        if cmd { s.jump(dr, dc, shift, seen) } else { s.go(dr, dc, shift, seen) }
+        return .Nothing
+    }
+    match key {
+        .Char { ch } => {
+            if alt && chord_char(ch) == '=' { return run(mut s, .AutoSum, seen) }
+            if cmd {
+                if chord_char(ch) == '`' && !shift { return option(mut s, .ShowFormulas, seen) }
+                if ch == ',' { return run(mut s, .Options, seen) }
+                if ctrl_command(ch, shift) is .Some(c) { return run(mut s, c, seen) }
+                return .Nothing
+            }
+            s.typed(ch, seen)
+        }
+        .Space => {
+            if cmd { return run(mut s, .SelectColumn, seen) }
+            if shift && !s.editing && s.panel == .Closed { return run(mut s, .SelectRow, seen) }
+            s.typed(32, seen)
+        }
+        .Enter => {
+            if cmd { return run(mut s, .FillSelection, seen) }
+            return run(mut s, if shift { .EnterBack } else { .Enter }, seen)
+        }
+        .Tab => return run(mut s, if shift { .TabBack } else { .Tab }, seen)
+        .Escape => return run(mut s, .Escape, seen)
+        .Backspace => return run(mut s, .Backspace, seen)
+        .Delete => return run(mut s, .Delete, seen)
+        .Insert => {}
+        .Home => {
+            if s.editing && s.deep {
+                s.caret = 0
+            } else {
+                s.commit()
+                s.select(if cmd { 0 } else { s.r }, 0, shift, seen)
+            }
+        }
+        .End => {
+            if s.editing && s.deep {
+                s.caret = s.draft.len()
+            } else {
+                s.commit()
+                let last_r: u64 = 0
+                let last_c: u64 = 0
+                for id in s.book.sheet.cells.keys_view() {
+                    if cmd || id / COLS == s.r { last_c = std.num.max(last_c, id % COLS) }
+                    last_r = std.num.max(last_r, id / COLS)
+                }
+                s.select(if cmd { last_r } else { s.r }, last_c, shift, seen)
+            }
+        }
+        .PageUp => {
+            s.commit()
+            if alt { s.go(0, 0 - across, shift, seen) } else { s.go(0 - page, 0, shift, seen) }
+        }
+        .PageDown => {
+            s.commit()
+            if alt { s.go(0, across, shift, seen) } else { s.go(page, 0, shift, seen) }
+        }
+        .F { n } => match n {
+            2 => return run(mut s, .Edit, seen)
+            3 => return run(mut s, .Find, seen)
+            4 => return run(mut s, .CycleRef, seen)
+            5 => return run(mut s, .Goto, seen)
+            9 => return run(mut s, .Recalc, seen)
+            10 => return run(mut s, .Options, seen)
+            12 => return run(mut s, .SaveAs, seen)
+            _ => {}
+        }
+        _ => {}
+    }
+    .Nothing
+}

@@ -1,0 +1,94 @@
+namespace exqel
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Does what `update` asked for. Returns `false` when the window should close.
+pub fn handle(mut s: State, msg: Msg, host: u64, settings_file: str) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    let before = s.rev
+    let effect = update(mut s, msg)
+    match effect {
+        .Nothing => {}
+        .Save => save(mut s, s.path.clone())
+        .SaveTo => save(mut s, s.query.clone())
+        .OpenFrom => open(mut s, s.query.clone())
+        .AskSaveAs => {
+            let asked: Option<Option<str>> = try ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some("table.exqel"), allowed_extensions: ["exqel", "csv"] })
+            match move asked {
+                .Some(chosen) => {
+                    if move chosen is .Some(path) { save(mut s, move path) }
+                }
+                // No system dialog here: ask for the name inside the window.
+                .None => {
+                    s.query = ""
+                    s.panel = .SaveAs
+                }
+            }
+        }
+        .AskOpen => {
+            let asked: Option<Option<Vec<str>>> = try ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["exqel", "csv"] })
+            match move asked {
+                .Some(chosen) => {
+                    if move chosen is .Some(paths) && !paths.is_empty() { open(mut s, paths[0].clone()) }
+                }
+                .None => {
+                    s.query = ""
+                    s.panel = .OpenPath
+                }
+            }
+        }
+        .PutClipboard => {
+            if !ui.engine.host_clipboard_write(host, s.clip_text) { s.note = "Скопировано только внутри программы" }
+        }
+        .GetClipboard => s.paste(ui.engine.host_clipboard_read(host))
+        .SaveSettings => {
+            let written = try std.sys.write_text(settings_file, s.settings.to_text())
+            if written.is_err() { s.note = "Не удалось сохранить настройки" }
+            let _ = ui.WindowHost.set_theme(host, if s.settings.dark { 0u64 } else { 1u64 })
+        }
+        .StampDate | .StampTime => {
+            let local: Option<std.time.DateTime> = try std.time.local(std.sys.Clock.wall())
+            match local {
+                .Some(now) => s.stamp(if effect == .StampDate {
+                    "${two(now.date.day.to_u64())}.${two(now.date.month.to_u64())}.${now.date.year}"
+                } else {
+                    "${two(now.time.hour.to_u64())}:${two(now.time.minute.to_u64())}"
+                })
+                .None => s.note = "Не удалось узнать время"
+            }
+        }
+        .Quit => {
+            autosave(mut s)
+            return false
+        }
+    }
+    // The disk is touched only when the book changed, not on every key.
+    if s.rev != before { autosave(mut s) }
+    true
+}
+
+/// `exqel [file]`: a `.exqel` workbook or a `.csv` table, `table.exqel` by default.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live } {
+        let args = std.os.args()
+        let path = if args.len() > 0 { args[0].clone() } else { "table.exqel" }
+        let settings_file = settings_path()
+        let opened = open_state(move path, read_settings(settings_file))
+        let state = match move opened {
+            .Some(state) => move state
+            .None => {
+                std.sys.Stdio.eprintln("exqel: cannot read the file: it is not a table of at most 200 rows and 26 columns")
+                return 1
+            }
+        }
+        let sh = ui.Window.open(1180.0, 720.0, "ExQel", if state.settings.dark { .Dark } else { .Light }, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { return 2 }
+        defer sh.close()
+        let host = sh.core.host_handle()
+        let scene = ui.Scene.new<Msg>(1180.0, 720.0)
+        sh.run_with(mut scene, mut state, 16, draw, { mut s, move msg, move cmds =>
+            if !handle(mut s, msg, host, settings_file) { cmds.quit() }
+            move cmds
+        })
+        0
+    }
+}

@@ -1,0 +1,45 @@
+namespace exqel
+
+/// Window-wide keys. Typed characters arrive as keys, so every printable one is bound.
+/// What each one does is decided in `press`.
+pub fn bind_keys(mut v: ui.View<Msg>, seen: Seen) {
+    for ch in 33u32..127 {
+        bind(mut v, .Char { ch }, false, false, false, seen)
+        bind(mut v, .Char { ch }, false, true, false, seen)
+        bind(mut v, .Char { ch }, true, false, false, seen)
+        bind(mut v, .Char { ch }, true, true, false, seen)
+    }
+    for ch in 0x430u32..0x450 {
+        bind(mut v, .Char { ch }, false, false, false, seen)
+        bind(mut v, .Char { ch: ch - 32 }, false, true, false, seen)
+        bind(mut v, .Char { ch }, true, false, false, seen)
+        bind(mut v, .Char { ch }, true, true, false, seen)
+        // Caps Lock types capitals without Shift.
+        bind(mut v, .Char { ch: ch - 32 }, false, false, false, seen)
+    }
+    for ch in [0x401u32, 0x451, 0x2116, 0x20BD] {
+        bind(mut v, .Char { ch }, false, false, false, seen)
+        bind(mut v, .Char { ch }, false, true, false, seen)
+    }
+    bind(mut v, .Char { ch: '=' }, false, false, true, seen)
+    for key in [ui.KeyIn.Up, .Down, .Left, .Right, .Home, .End, .Enter, .Space, .Tab] {
+        bind(mut v, key, false, false, false, seen)
+        bind(mut v, key, false, true, false, seen)
+        bind(mut v, key, true, false, false, seen)
+        bind(mut v, key, true, true, false, seen)
+    }
+    for key in [ui.KeyIn.PageUp, .PageDown] {
+        bind(mut v, key, false, false, false, seen)
+        bind(mut v, key, false, true, false, seen)
+        bind(mut v, key, false, false, true, seen)
+    }
+    for key in [ui.KeyIn.Escape, .Backspace, .Delete] {
+        bind(mut v, key, false, false, false, seen)
+        bind(mut v, key, false, true, false, seen)
+    }
+    for n in [2u8, 3, 4, 5, 9, 10, 12] { bind(mut v, .F { n }, false, false, false, seen) }
+}
+
+fn bind(mut v: ui.View<Msg>, key: ui.KeyIn, cmd: bool, shift: bool, alt: bool, seen: Seen) {
+    v.key(key, ui.Mods { cmd, shift, opt: alt }, .Key { key, cmd, shift, alt, seen })
+}

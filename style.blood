@@ -1,0 +1,83 @@
+namespace exqel
+
+// A cell style is packed into a u32; zero is the default.
+pub const BOLD: u32 = 1
+pub const UNDERLINE: u32 = 2
+pub const STRIKE: u32 = 4
+
+pub const ALIGN: u32 = 3
+pub const FORMAT: u32 = 5
+pub const DECIMALS: u32 = 8
+pub const FILL: u32 = 12
+pub const INK: u32 = 16
+
+pub const F_GENERAL: u32 = 0
+pub const F_NUMBER: u32 = 1
+pub const F_THOUSANDS: u32 = 2
+pub const F_PERCENT: u32 = 3
+pub const F_MONEY: u32 = 4
+pub const F_SCIENCE: u32 = 5
+
+/// Reads a field: `ALIGN` is 2 bits, `FORMAT` 3, the others 4.
+pub fn field(style: u32, at: u32) -> u32 {
+    let mask: u32 = if at == ALIGN { 3 } else if at == FORMAT { 7 } else { 15 }
+    (style >> at) & mask
+}
+
+pub fn with_field(style: u32, at: u32, value: u32) -> u32 {
+    let mask: u32 = if at == ALIGN { 3 } else if at == FORMAT { 7 } else { 15 }
+    (style & (0xFFFFFFFF ^ (mask << at))) | ((value & mask) << at)
+}
+
+/// `1234567.5` with two decimals and grouping is `1 234 567.50`.
+pub fn fixed(x: f64, places: u32, group: bool) -> str {
+    if std.f64.abs(x) >= 1.0e15 { return format_num(x) }
+    let scale = std.f64.pow(10.0, places.to_f64())
+    let units = std.f64.round(std.f64.abs(x) * scale)
+    let whole = std.f64.floor(units / scale)
+    let digits = format_num(whole)
+    let out = if x < 0.0 && units > 0.0 { "-" } else { "" }
+    if group {
+        let n = digits.len()
+        for i in 0..n {
+            if i > 0 && (n - i) % 3 == 0 { out.push(" ") }
+            out.push(digits[i..i + 1])
+        }
+    } else {
+        out.push(digits)
+    }
+    if places > 0 {
+        // Leading zeros of the fraction come from the added power of ten.
+        let frac = format_num(units - whole * scale + scale)
+        out.push(".")
+        out.push(frac[1..frac.len()])
+    }
+    move out
+}
+
+pub fn format_value(x: f64, style: u32) -> str {
+    let places = field(style, DECIMALS)
+    match field(style, FORMAT) {
+        1 => fixed(x, places, false)
+        2 => fixed(x, places, true)
+        3 => "${fixed(x * 100.0, places, false)}%"
+        4 => "${fixed(x, places, true)} ₽"
+        5 => science(x, places)
+        _ => format_num(x)
+    }
+}
+
+fn science(x: f64, places: u32) -> str {
+    if x == 0.0 { return "${fixed(0.0, places, false)}E+0" }
+    let m = x
+    let e: i64 = 0
+    while std.f64.abs(m) >= 10.0 {
+        m = m / 10.0
+        e += 1
+    }
+    while std.f64.abs(m) < 1.0 {
+        m = m * 10.0
+        e -= 1
+    }
+    "${fixed(m, places, false)}E${if e < 0 { "" } else { "+" }}$e"
+}

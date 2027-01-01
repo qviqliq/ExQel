@@ -1,0 +1,170 @@
+namespace exqel
+
+const UNDO_LIMIT: u64 = 200
+
+/// The window size in points. Every message carries it, so scrolling knows what is visible.
+@derive(Copy, Eq)
+pub struct Seen { w: u32, h: u32 }
+
+/// What a cell held before a change.
+struct Change { id: u64, text: str, style: u32 }
+
+/// A computed cell, ready to paint.
+pub struct Shown {
+    pub text: str
+    pub number: Option<f64> = .None
+    pub failed: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Panel { Closed, Find, Replace, Goto, SaveAs, OpenPath, Options, Format }
+
+pub struct State {
+    pub book: Book
+    pub settings: Settings
+    pub path: str
+    pub r: u64 = 0
+    pub c: u64 = 0
+    /// The other corner of the selection.
+    pub ar: u64 = 0
+    pub ac: u64 = 0
+    pub top: u64 = 0
+    pub left: u64 = 0
+    pub tab_from: Option<u64> = .None
+    pub editing: bool = false
+    /// Editing started with F2 or a double click: arrows then move the caret.
+    pub deep: bool = false
+    pub draft: str = ""
+    pub caret: u64 = 0
+    pub panel: Panel = .Closed
+    pub query: str = ""
+    pub other: str = ""
+    pub on_other: bool = false
+    /// Values of all cells, recomputed after a change and not on every frame.
+    pub shown: Map<u64, Shown>
+    pub stale: bool = false
+    /// Bumped by every change to the book; `saved_rev` is what the file holds.
+    pub rev: u64 = 0
+    pub saved_rev: u64 = 0
+    undo: Vec<Vec<Change>>
+    redo: Vec<Vec<Change>>
+    batch: Vec<Change>
+    pub clip: Vec<str>
+    pub clip_styles: Vec<u32>
+    pub clip_w: u64 = 0
+    pub clip_r: u64 = 0
+    pub clip_c: u64 = 0
+    pub clip_cut: bool = false
+    /// The text last put on the system clipboard, to tell our copy from another program's.
+    pub clip_text: str = ""
+    pub note: str = ""
+    /// A command that discards unsaved work waits for a second press.
+    pub armed: Option<Cmd> = .None
+}
+
+pub fn State.new(move path: str, move book: Book, settings: Settings) -> State {
+    let s = State { book: move book, settings, path: move path, shown: Map.new(), undo: [], redo: [], batch: [], clip: [], clip_styles: [] }
+    s.recalc()
+    move s
+}
+
+pub fn State.dirty(s: State) -> bool { s.rev != s.saved_rev }
+
+pub fn State.recalc(mut s: State) {
+    s.shown = Map.new()
+    s.stale = false
+    let calc = Calc.new()
+    for r in 0..ROWS {
+        for c in 0..COLS {
+            let id = cell_id(r, c)
+            if !s.book.sheet.cells.contains(id) { continue }
+            let shown = match calc.value(s.book.sheet, r, c) {
+                .Num(x) => Shown { text: format_value(x, s.book.sheet.style(r, c)), number: .Some(x) }
+                .Err(f) => Shown { text: f.label(), failed: true }
+                other => Shown { text: other.show() }
+            }
+            s.shown.insert(id, move shown)
+        }
+    }
+}
+
+/// The only way a cell changes, so that undo sees every change.
+pub fn State.put(mut s: State, r: u64, c: u64, move text: str, style: u32) {
+    let old = s.book.sheet.raw(r, c)
+    let old_style = s.book.sheet.style(r, c)
+    if old == text && old_style == style { return }
+    s.batch.push(Change { id: cell_id(r, c), text: move old, style: old_style })
+    s.book.sheet.set(r, c, move text)
+    s.book.sheet.set_style(r, c, style)
+}
+
+pub fn State.put_text(mut s: State, r: u64, c: u64, move text: str) {
+    let style = s.book.sheet.style(r, c)
+    s.put(r, c, move text, style)
+}
+
+/// Closes the changes made so far into one undo step.
+pub fn State.seal(mut s: State) {
+    if s.batch.is_empty() { return }
+    let step = std.mem.replace(mut s.batch, [])
+    s.undo.push(move step)
+    if s.undo.len() > UNDO_LIMIT { s.undo = s.undo.slice(1, s.undo.len()) }
+    s.redo.clear()
+    s.changed()
+}
+
+fn State.changed(mut s: State) {
+    s.rev += 1
+    if s.settings.auto_calc { s.recalc() } else { s.stale = true }
+}
+
+fn apply(mut sheet: Sheet, move step: Vec<Change>) -> Vec<Change> {
+    let back: Vec<Change> = []
+    while (try step.pop()).ok() is .Some(change) {
+        let r = change.id / COLS
+        let c = change.id % COLS
+        back.push(Change { id: change.id, text: sheet.raw(r, c), style: sheet.style(r, c) })
+        sheet.set(r, c, change.text.clone())
+        sheet.set_style(r, c, change.style)
+    }
+    move back
+}
+
+pub fn State.undo_step(mut s: State) {
+    let step = (try s.undo.pop()).ok()
+    if step is .Some(step) {
+        s.redo.push(apply(mut s.book.sheet, step))
+        s.changed()
+    } else {
+        s.note = "Нечего отменять"
+    }
+}
+
+pub fn State.redo_step(mut s: State) {
+    let step = (try s.redo.pop()).ok()
+    if step is .Some(step) {
+        s.undo.push(apply(mut s.book.sheet, step))
+        s.changed()
+    } else {
+        s.note = "Нечего возвращать"
+    }
+}
+
+/// Replaces the book, as after opening a file: history no longer applies.
+pub fn State.load(mut s: State, move book: Book) {
+    s.book = move book
+    s.undo.clear()
+    s.redo.clear()
+    s.batch.clear()
+    s.editing = false
+    s.draft = ""
+    s.r = 0
+    s.c = 0
+    s.ar = 0
+    s.ac = 0
+    s.top = 0
+    s.left = 0
+    s.rev += 1
+    s.saved_rev = s.rev
+    s.recalc()
+}

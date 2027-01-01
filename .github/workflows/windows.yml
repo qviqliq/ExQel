@@ -1,0 +1,46 @@
+name: ExQel для Windows
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    env:
+      LLVM: clang+llvm-21.1.8-x86_64-pc-windows-msvc
+      LLVM_SHA256: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+    steps:
+      - uses: actions/checkout@v4
+      - name: LLVM 21.1.8
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "$env:LLVM.tar.xz"
+          curl.exe -fsSL -o $archive "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/$env:LLVM.tar.xz"
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:LLVM_SHA256) { throw 'LLVM: не та контрольная сумма' }
+          tar -xf $archive -C $env:RUNNER_TEMP
+          $bin = Join-Path $env:RUNNER_TEMP "$env:LLVM\bin"
+          $bin | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          "BLOOD_LLVM_DLL=$bin\LLVM-C.dll" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Собрать программу и установщик
+        shell: pwsh
+        run: ./build-windows.ps1 -Installer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExQel-Setup
+          path: dist/ExQel-Setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExQel-portable
+          path: |
+            dist/ExQel.exe
+            dist/vcruntime140*.dll
+      - name: Тесты
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
+          blood test

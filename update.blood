@@ -1,0 +1,835 @@
+namespace exqel
+
+@derive(Copy, Eq)
+pub enum Cmd {
+    New
+    Open
+    Save
+    SaveAs
+    Close
+    Undo
+    Redo
+    CopyCells
+    Cut
+    Paste
+    FillDown
+    FillRight
+    FillSelection
+    SelectAll
+    SelectRow
+    SelectColumn
+    Edit
+    Delete
+    Backspace
+    Escape
+    Enter
+    EnterBack
+    Tab
+    TabBack
+    AutoSum
+    Find
+    Replace
+    Goto
+    Options
+    FormatPanel
+    Submit
+    ReplaceAll
+    Bold
+    Underline
+    Strike
+    AlignAuto
+    AlignLeft
+    AlignCenter
+    AlignRight
+    General
+    Number
+    Thousands
+    Percent
+    Money
+    Science
+    MoreDecimals
+    LessDecimals
+    FillColor
+    InkColor
+    Insert
+    Remove
+    InsertCols
+    RemoveCols
+    Wider
+    Narrower
+    SortUp
+    SortDown
+    Date
+    Time
+    CopyAbove
+    CycleRef
+    Recalc
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Key { key: ui.KeyIn, cmd: bool, shift: bool, alt: bool, seen: Seen }
+    Click { r: u64, c: u64, extend: bool, edit: bool, seen: Seen }
+    /// A click on a row or column heading.
+    Heading { column: bool, index: u64, extend: bool, seen: Seen }
+    Scroll { dr: i64, dc: i64, seen: Seen }
+    Do { cmd: Cmd, seen: Seen }
+    Set { what: Option_, seen: Seen }
+    Field { other: bool, seen: Seen }
+}
+
+/// Work that needs the outside world; `handle` does it.
+@derive(Copy, Eq)
+pub enum Effect {
+    Nothing
+    Save
+    AskSaveAs
+    AskOpen
+    SaveTo
+    OpenFrom
+    PutClipboard
+    GetClipboard
+    SaveSettings
+    StampDate
+    StampTime
+    Quit
+}
+
+fn offset(at: u64, by: i64, limit: u64) -> u64 {
+    std.num.clamp(at.to_i64() + by, 0, limit.to_i64() - 1).to_u64()
+}
+
+/// The selection as `(top, left, bottom, right)`, inclusive.
+pub fn State.selection(s: State) -> (u64, u64, u64, u64) {
+    (std.num.min(s.r, s.ar), std.num.min(s.c, s.ac), std.num.max(s.r, s.ar), std.num.max(s.c, s.ac))
+}
+
+/// The selection, cut down to the part of the sheet that holds anything.
+fn State.used_selection(s: State) -> (u64, u64, u64, u64) {
+    let (t, l, b, rt) = s.selection()
+    let last_r: u64 = t
+    let last_c: u64 = l
+    for id in s.book.sheet.cells.keys_view() {
+        last_r = std.num.max(last_r, id / COLS)
+        last_c = std.num.max(last_c, id % COLS)
+    }
+    for id in s.book.sheet.styles.keys_view() {
+        last_r = std.num.max(last_r, id / COLS)
+        last_c = std.num.max(last_c, id % COLS)
+    }
+    (t, l, std.num.min(b, last_r), std.num.min(rt, last_c))
+}
+
+fn State.select(mut s: State, r: u64, c: u64, extend: bool, seen: Seen) {
+    s.tab_from = .None
+    s.r = r
+    s.c = c
+    if !extend {
+        s.ar = r
+        s.ac = c
+    }
+    s.follow(seen)
+}
+
+fn State.go(mut s: State, dr: i64, dc: i64, extend: bool, seen: Seen) {
+    s.select(offset(s.r, dr, ROWS), offset(s.c, dc, COLS), extend, seen)
+}
+
+/// Ctrl+arrow: to the edge of the block of filled cells, or on to the next one.
+fn State.jump(mut s: State, dr: i64, dc: i64, extend: bool, seen: Seen) {
+    let r = s.r
+    let c = s.c
+    let filled = s.book.sheet.cells.contains(cell_id(offset(r, dr, ROWS), offset(c, dc, COLS)))
+        && s.book.sheet.cells.contains(cell_id(r, c))
+    loop {
+        let nr = offset(r, dr, ROWS)
+        let nc = offset(c, dc, COLS)
+        if nr == r && nc == c { break }
+        let there = s.book.sheet.cells.contains(cell_id(nr, nc))
+        if filled && !there { break }
+        r = nr
+        c = nc
+        if !filled && there { break }
+    }
+    s.select(r, c, extend, seen)
+}
+
+fn State.commit(mut s: State) {
+    if !s.editing { return }
+    s.editing = false
+    let text = std.mem.replace(mut s.draft, "")
+    s.put_text(s.r, s.c, move text)
+    s.seal()
+}
+
+fn State.begin(mut s: State, deep: bool, move text: str) {
+    s.editing = true
+    s.deep = deep
+    s.caret = text.len()
+    s.draft = move text
+}
+
+fn State.insert_text(mut s: State, text: str) {
+    s.draft = "${s.draft[0..s.caret]}$text${s.draft[s.caret..s.draft.len()]}"
+    s.caret += text.len()
+}
+
+fn char_before(text: str, at: u64) -> u64 {
+    if at == 0 { 0 } else { text.floor_char_boundary(at - 1) }
+}
+
+fn char_after(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+    std.num.min(i, text.len())
+}
+
+/// Enter moves as set in the options, cycling inside a selected block.
+fn State.advance(mut s: State, dr: i64, dc: i64, seen: Seen) {
+    let (t, l, b, rt) = s.selection()
+    if t == b && l == rt {
+        s.go(dr, dc, false, seen)
+        return
+    }
+    let h = (b - t + 1).to_i64()
+    let w = (rt - l + 1).to_i64()
+    let total = h * w
+    let i = if dr != 0 {
+        (s.c - l).to_i64() * h + (s.r - t).to_i64() + dr
+    } else {
+        (s.r - t).to_i64() * w + (s.c - l).to_i64() + dc
+    }
+    let k = (i + total) % total
+    if dr != 0 {
+        s.r = t + (k % h).to_u64()
+        s.c = l + (k / h).to_u64()
+    } else {
+        s.r = t + (k / w).to_u64()
+        s.c = l + (k % w).to_u64()
+    }
+    s.follow(seen)
+}
+
+fn State.enter(mut s: State, back: bool, seen: Seen) {
+    s.commit()
+    let sign: i64 = if back { -1 } else { 1 }
+    let home = s.tab_from
+    s.tab_from = .None
+    if s.settings.enter == ENTER_DOWN && !back && s.r == s.ar && s.c == s.ac && home is .Some(c) {
+        s.select(offset(s.r, 1, ROWS), c, false, seen)
+        return
+    }
+    match s.settings.enter {
+        0 => s.advance(sign, 0, seen)
+        1 => s.advance(0, sign, seen)
+        2 => s.advance(0 - sign, 0, seen)
+        3 => s.advance(0, 0 - sign, seen)
+        _ => {}
+    }
+}
+
+fn State.clear_selection(mut s: State) {
+    let (t, l, b, rt) = s.used_selection()
+    for r in t..=b {
+        for c in l..=rt { s.put_text(r, c, "") }
+    }
+    s.seal()
+}
+
+fn State.take_copy(mut s: State, cut: bool) {
+    let (t, l, b, rt) = s.used_selection()
+    s.clip.clear()
+    s.clip_styles.clear()
+    let text = ""
+    for r in t..=b {
+        for c in l..=rt {
+            s.clip.push(s.book.sheet.raw(r, c))
+            s.clip_styles.push(s.book.sheet.style(r, c))
+            if c > l { text.push("\t") }
+            if s.shown.get_view(cell_id(r, c)) is .Some(shown) { text.push(shown.text) }
+        }
+        text.push("\n")
+    }
+    s.clip_w = rt - l + 1
+    s.clip_r = t
+    s.clip_c = l
+    s.clip_cut = cut
+    s.clip_text = move text
+    s.note = if cut { "Вырезано: вставьте на новое место" } else { "Скопировано ячеек: ${s.clip.len()}" }
+}
+
+/// Pastes what the system clipboard holds: our own copy with formulas and styles, anything else
+/// as plain values.
+pub fn State.paste(mut s: State, outside: Option<str>) {
+    let text = outside ?? s.clip_text.clone()
+    let ours = !s.clip.is_empty() && (text.is_empty() || text.replace("\r", "") == s.clip_text)
+    let (t, l, b, rt) = s.selection()
+    if !ours {
+        let rows = parse_tsv(text)
+        if rows.is_empty() {
+            s.note = "Буфер пуст"
+            return
+        }
+        for i in 0..rows.len() {
+            for j in 0..rows[i].len() {
+                if t + i < ROWS && l + j < COLS { s.put_text(t + i, l + j, rows[i][j].clone()) }
+            }
+        }
+        s.seal()
+        return
+    }
+    let h = s.clip.len() / s.clip_w
+    if s.clip_cut {
+        for i in 0..h {
+            for j in 0..s.clip_w { s.put(s.clip_r + i, s.clip_c + j, "", 0) }
+        }
+    }
+    // A selection larger than the copy is filled by repeating it.
+    let rows = if s.clip_cut { h } else { std.num.max(h, b - t + 1) }
+    let cols = if s.clip_cut { s.clip_w } else { std.num.max(s.clip_w, rt - l + 1) }
+    for i in 0..rows {
+        for j in 0..cols {
+            let r = t + i
+            let c = l + j
+            if r >= ROWS || c >= COLS { continue }
+            let at = (i % h) * s.clip_w + j % s.clip_w
+            let raw = s.clip[at].clone()
+            let style = s.clip_styles[at]
+            let text = if s.clip_cut {
+                move raw
+            } else {
+                let dr = r.to_i64() - (s.clip_r + i % h).to_i64()
+                let dc = c.to_i64() - (s.clip_c + j % s.clip_w).to_i64()
+                shift_formula(raw, dr, dc)
+            }
+            s.put(r, c, move text, style)
+        }
+    }
+    s.seal()
+    if s.clip_cut {
+        s.clip.clear()
+        s.clip_text = ""
+        s.clip_cut = false
+    }
+}
+
+fn State.fill(mut s: State, down: bool) {
+    let (t, l, b, rt) = s.selection()
+    // With a single line selected, Ctrl+D and Ctrl+R copy the neighbour, as in Excel.
+    let first_r = if down && t == b && t > 0 { t - 1 } else { t }
+    let first_c = if !down && l == rt && l > 0 { l - 1 } else { l }
+    for r in t..=b {
+        for c in l..=rt {
+            let from_r = if down { first_r } else { r }
+            let from_c = if down { c } else { first_c }
+            let raw = s.book.sheet.raw(from_r, from_c)
+            let style = s.book.sheet.style(from_r, from_c)
+            s.put(r, c, shift_formula(raw, r.to_i64() - from_r.to_i64(), c.to_i64() - from_c.to_i64()), style)
+        }
+    }
+    s.seal()
+}
+
+/// Ctrl+Enter: the typed text goes into every selected cell.
+fn State.fill_selection(mut s: State) {
+    if !s.editing { return }
+    s.editing = false
+    let text = std.mem.replace(mut s.draft, "")
+    let (t, l, b, rt) = s.selection()
+    for r in t..=b {
+        for c in l..=rt {
+            s.put_text(r, c, shift_formula(text, r.to_i64() - s.r.to_i64(), c.to_i64() - s.c.to_i64()))
+        }
+    }
+    s.seal()
+}
+
+/// Sets one field of the style of every selected cell.
+fn State.restyle(mut s: State, at: u32, value: u32) {
+    let (t, l, b, rt) = s.selection()
+    for r in t..=b {
+        for c in l..=rt {
+            let style = with_field(s.book.sheet.style(r, c), at, value)
+            s.put(r, c, s.book.sheet.raw(r, c), style)
+        }
+    }
+    s.seal()
+}
+
+fn State.toggle_style(mut s: State, bit: u32) {
+    let on = s.book.sheet.style(s.r, s.c) & bit == 0
+    let (t, l, b, rt) = s.selection()
+    for r in t..=b {
+        for c in l..=rt {
+            let style = s.book.sheet.style(r, c)
+            let next = if on { style | bit } else { style & (0xFFFFFFFF ^ bit) }
+            s.put(r, c, s.book.sheet.raw(r, c), next)
+        }
+    }
+    s.seal()
+}
+
+fn State.number_format(mut s: State, format: u32) {
+    let (t, l, b, rt) = s.selection()
+    let places: u32 = if format == F_GENERAL { 0 } else { 2 }
+    for r in t..=b {
+        for c in l..=rt {
+            let style = with_field(with_field(s.book.sheet.style(r, c), FORMAT, format), DECIMALS, places)
+            s.put(r, c, s.book.sheet.raw(r, c), style)
+        }
+    }
+    s.seal()
+}
+
+fn State.decimals(mut s: State, by: i64) {
+    let style = s.book.sheet.style(s.r, s.c)
+    if field(style, FORMAT) == F_GENERAL { s.restyle(FORMAT, F_NUMBER) }
+    let places = std.num.clamp(field(style, DECIMALS).to_i64() + by, 0, 9).to_u32()
+    s.restyle(DECIMALS, places)
+}
+
+/// Inserts (`count > 0`) or deletes whole rows or columns and renumbers every formula.
+fn State.reshape(mut s: State, rows: bool, at: u64, count: i64) {
+    let cells: Vec<(u64, u64, str, u32)> = []
+    for r in 0..ROWS {
+        for c in 0..COLS {
+            let raw = s.book.sheet.raw(r, c)
+            let style = s.book.sheet.style(r, c)
+            if raw.is_empty() && style == 0 { continue }
+            cells.push((r, c, move raw, style))
+            s.put(r, c, "", 0)
+        }
+    }
+    for cell in cells {
+        let line = if rows { cell.0 } else { cell.1 }
+        let moved = line.to_i64()
+        if line >= at {
+            if count < 0 && moved < at.to_i64() - count { continue }
+            moved += count
+        }
+        let r = if rows { moved.to_u64() } else { cell.0 }
+        let c = if rows { cell.1 } else { moved.to_u64() }
+        if r < ROWS && c < COLS { s.put(r, c, adjust_formula(cell.2, rows, at, count), cell.3) }
+    }
+    s.seal()
+}
+
+fn State.insert_lines(mut s: State, rows: bool, remove: bool) {
+    let (t, l, b, rt) = s.selection()
+    let at = if rows { t } else { l }
+    let span = if rows { b - t + 1 } else { rt - l + 1 }
+    s.reshape(rows, at, if remove { 0 - span.to_i64() } else { span.to_i64() })
+}
+
+/// Sorts the selected rows by the active column: numbers, then text, empty cells last.
+fn State.sort(mut s: State, descending: bool) {
+    let (t, l, b, rt) = s.used_selection()
+    if t >= b {
+        s.note = "Выделите строки для сортировки"
+        return
+    }
+    let order: Vec<(u64, u8, f64, str)> = []
+    for r in t..=b {
+        let item: (u64, u8, f64, str) = match s.shown.get_view(cell_id(r, s.c)) {
+            .Some(shown) => match shown.number {
+                .Some(x) => (r, 0, x, "")
+                .None => (r, 1, 0.0, upper(shown.text))
+            }
+            .None => (r, 2, 0.0, "")
+        }
+        order.push(move item)
+    }
+    // Insertion sort: stable, and a sheet has at most 200 rows.
+    for i in 1..order.len() {
+        let j = i
+        while j > 0 && after(order[j - 1], order[j], descending) {
+            let upper_item = order[j - 1].clone()
+            order[j - 1] = order[j].clone()
+            order[j] = move upper_item
+            j -= 1
+        }
+    }
+    let w = rt - l + 1
+    let raws: Vec<str> = []
+    let styles: Vec<u32> = []
+    for item in order {
+        for c in l..=rt {
+            raws.push(s.book.sheet.raw(item.0, c))
+            styles.push(s.book.sheet.style(item.0, c))
+        }
+    }
+    for i in 0..order.len() {
+        for j in 0..w {
+            let text = shift_formula(raws[i * w + j], (t + i).to_i64() - order[i].0.to_i64(), 0)
+            s.put(t + i, l + j, move text, styles[i * w + j])
+        }
+    }
+    s.seal()
+}
+
+fn after(a: (u64, u8, f64, str), b: (u64, u8, f64, str), descending: bool) -> bool {
+    if a.1 == 2 || b.1 == 2 { return a.1 == 2 && b.1 != 2 }
+    if descending { less(b, a) } else { less(a, b) == false && less(b, a) }
+}
+
+fn less(a: (u64, u8, f64, str), b: (u64, u8, f64, str)) -> bool {
+    if a.1 != b.1 { return a.1 < b.1 }
+    if a.1 == 0 { return a.2 < b.2 }
+    let n = std.num.min(a.3.len(), b.3.len())
+    for i in 0..n {
+        if a.3.byte(i) != b.3.byte(i) { return a.3.byte(i) < b.3.byte(i) }
+    }
+    a.3.len() < b.3.len()
+}
+
+/// Starts `=СУММ(..)` over the run of numbers above the active cell, or else to its left.
+fn State.autosum(mut s: State) {
+    let from = s.r
+    while from > 0 && s.number_at(from - 1, s.c) { from -= 1 }
+    if from < s.r {
+        s.begin(false, "=СУММ(${cell_name(from, s.c)}:${cell_name(s.r - 1, s.c)})")
+        return
+    }
+    let left = s.c
+    while left > 0 && s.number_at(s.r, left - 1) { left -= 1 }
+    if left < s.c {
+        s.begin(false, "=СУММ(${cell_name(s.r, left)}:${cell_name(s.r, s.c - 1)})")
+    } else {
+        s.begin(false, "=СУММ(")
+    }
+}
+
+fn State.number_at(s: State, r: u64, c: u64) -> bool {
+    match s.shown.get_view(cell_id(r, c)) {
+        .Some(shown) => shown.number.is_some()
+        .None => false
+    }
+}
+
+/// Types today's date or the time, as Ctrl+; does.
+fn State.stamp(mut s: State, text: str) {
+    if !s.editing { s.begin(false, "") }
+    s.insert_text(text)
+}
+
+/// Looks for `query` after the active cell, row by row, wrapping round.
+fn State.find_next(mut s: State, seen: Seen) -> bool {
+    if s.query.is_empty() { return false }
+    let needle = upper(s.query)
+    let total = ROWS * COLS
+    let start = cell_id(s.r, s.c)
+    for step in 1..=total {
+        let id = (start + step) % total
+        if !s.book.sheet.cells.contains(id) { continue }
+        let raw = s.book.sheet.raw(id / COLS, id % COLS)
+        let hit = upper(raw).contains(needle) || match s.shown.get_view(id) {
+            .Some(shown) => upper(shown.text).contains(needle)
+            .None => false
+        }
+        if hit {
+            s.select(id / COLS, id % COLS, false, seen)
+            return true
+        }
+    }
+    false
+}
+
+fn State.replace_all(mut s: State) {
+    if s.query.is_empty() { return }
+    let n: u64 = 0
+    for r in 0..ROWS {
+        for c in 0..COLS {
+            let raw = s.book.sheet.raw(r, c)
+            if !raw.contains(s.query) { continue }
+            s.put_text(r, c, raw.replace(s.query, s.other))
+            n += 1
+        }
+    }
+    s.seal()
+    s.note = "Заменено ячеек: $n"
+}
+
+fn State.open_panel(mut s: State, panel: Panel) {
+    s.commit()
+    s.panel = panel
+    s.on_other = false
+    if panel == .Goto || panel == .SaveAs || panel == .OpenPath { s.query = "" }
+}
+
+/// Enter inside a panel.
+fn State.submit(mut s: State, seen: Seen) -> Effect {
+    match s.panel {
+        .Find => {
+            if !s.find_next(seen) { s.note = "Не найдено" }
+        }
+        .Replace => s.replace_all()
+        .Goto => {
+            let word = upper(s.query.trim())
+            let p = Parser { src: word.clone(), at: 0 }
+            let parsed = read_ref(mut p)
+            if parsed is .Some(at) && p.at == word.len() {
+                s.select(at.0, at.1, false, seen)
+                s.panel = .Closed
+            } else {
+                s.note = "Нет такой ячейки"
+            }
+        }
+        .SaveAs => {
+            s.panel = .Closed
+            if !s.query.is_empty() { return .SaveTo }
+        }
+        .OpenPath => {
+            s.panel = .Closed
+            if !s.query.is_empty() { return .OpenFrom }
+        }
+        _ => s.panel = .Closed
+    }
+    .Nothing
+}
+
+/// A command that would throw away unsaved work runs only when pressed twice.
+fn State.confirmed(mut s: State, cmd: Cmd) -> bool {
+    if !s.dirty() || s.armed == .Some(cmd) {
+        s.armed = .None
+        return true
+    }
+    s.armed = .Some(cmd)
+    s.note = "Есть несохранённые изменения. Повторите команду, чтобы продолжить без сохранения"
+    false
+}
+
+fn command(mut s: State, cmd: Cmd, seen: Seen) -> Effect {
+    if cmd != .New && cmd != .Open { s.armed = .None }
+    // Commands that work on the cells first take in what is being typed.
+    match cmd {
+        .Edit | .Delete | .Backspace | .Escape | .Enter | .EnterBack | .FillSelection
+        | .Date | .Time | .CycleRef | .Submit | .Find | .Replace | .Goto | .ReplaceAll => {}
+        _ => s.commit()
+    }
+    match cmd {
+        .Save => return .Save
+        .SaveAs => return .AskSaveAs
+        .Open => {
+            if s.confirmed(cmd) { return .AskOpen }
+        }
+        .New => {
+            if s.confirmed(cmd) {
+                s.load(Book.new())
+                s.path = "table.exqel"
+            }
+        }
+        .Close => return .Quit
+        .Undo => s.undo_step()
+        .Redo => s.redo_step()
+        .CopyCells => {
+            s.take_copy(false)
+            return .PutClipboard
+        }
+        .Cut => {
+            s.take_copy(true)
+            return .PutClipboard
+        }
+        .Paste => return .GetClipboard
+        .FillDown => s.fill(true)
+        .FillRight => s.fill(false)
+        .FillSelection => s.fill_selection()
+        .SelectAll => {
+            s.r = 0
+            s.c = 0
+            s.ar = ROWS - 1
+            s.ac = COLS - 1
+            s.follow(seen)
+        }
+        .SelectRow => {
+            s.ac = 0
+            s.c = COLS - 1
+        }
+        .SelectColumn => {
+            s.ar = 0
+            s.r = ROWS - 1
+        }
+        .Edit => {
+            if s.editing {
+                s.deep = !s.deep
+            } else {
+                s.begin(true, s.book.sheet.raw(s.r, s.c))
+                s.follow(seen)
+            }
+        }
+        .Delete => {
+            if s.panel != .Closed {
+                s.field_clear()
+            } else if s.editing {
+                if s.caret < s.draft.len() {
+                    s.draft = "${s.draft[0..s.caret]}${s.draft[char_after(s.draft, s.caret)..s.draft.len()]}"
+                }
+            } else {
+                s.clear_selection()
+            }
+        }
+        .Backspace => {
+            if s.panel != .Closed {
+                s.field_backspace()
+            } else if !s.editing {
+                s.begin(false, "")
+            } else if s.caret > 0 {
+                let from = char_before(s.draft, s.caret)
+                s.draft = "${s.draft[0..from]}${s.draft[s.caret..s.draft.len()]}"
+                s.caret = from
+            }
+        }
+        .Escape => {
+            if s.panel != .Closed {
+                s.panel = .Closed
+            } else {
+                s.editing = false
+                s.draft = ""
+                s.ar = s.r
+                s.ac = s.c
+                s.clip_cut = false
+            }
+        }
+        .Enter => {
+            if s.panel != .Closed { return s.submit(seen) }
+            s.enter(false, seen)
+        }
+        .EnterBack => s.enter(true, seen)
+        .Tab => {
+            if s.panel == .Replace {
+                s.on_other = !s.on_other
+            } else {
+                let from = s.tab_from ?? s.c
+                s.advance(0, 1, seen)
+                s.tab_from = .Some(from)
+            }
+        }
+        .TabBack => {
+            if s.panel == .Replace { s.on_other = !s.on_other } else { s.advance(0, -1, seen) }
+        }
+        .AutoSum => s.autosum()
+        .Find => s.open_panel(.Find)
+        .Replace => s.open_panel(.Replace)
+        .Goto => s.open_panel(.Goto)
+        .Options => s.open_panel(if s.panel == .Options { .Closed } else { .Options })
+        .FormatPanel => s.open_panel(if s.panel == .Format { .Closed } else { .Format })
+        .Submit => return s.submit(seen)
+        .ReplaceAll => s.replace_all()
+        .Bold => s.toggle_style(BOLD)
+        .Underline => s.toggle_style(UNDERLINE)
+        .Strike => s.toggle_style(STRIKE)
+        .AlignAuto => s.restyle(ALIGN, 0)
+        .AlignLeft => s.restyle(ALIGN, 1)
+        .AlignCenter => s.restyle(ALIGN, 2)
+        .AlignRight => s.restyle(ALIGN, 3)
+        .General => s.number_format(F_GENERAL)
+        .Number => s.number_format(F_NUMBER)
+        .Thousands => s.number_format(F_THOUSANDS)
+        .Percent => s.number_format(F_PERCENT)
+        .Money => s.number_format(F_MONEY)
+        .Science => s.number_format(F_SCIENCE)
+        .MoreDecimals => s.decimals(1)
+        .LessDecimals => s.decimals(-1)
+        .FillColor => s.restyle(FILL, (field(s.book.sheet.style(s.r, s.c), FILL) + 1) % 7)
+        .InkColor => s.restyle(INK, (field(s.book.sheet.style(s.r, s.c), INK) + 1) % 7)
+        // Whole columns selected insert columns; anything else inserts rows.
+        .Insert => s.insert_lines(!(s.selection().0 == 0 && s.selection().2 == ROWS - 1), false)
+        .Remove => s.insert_lines(!(s.selection().0 == 0 && s.selection().2 == ROWS - 1), true)
+        .InsertCols => s.insert_lines(false, false)
+        .RemoveCols => s.insert_lines(false, true)
+        .Wider | .Narrower => {
+            let (_, l, _, rt) = s.selection()
+            for c in l..=rt {
+                let w = s.book.widths[c]
+                s.book.widths[c] = if cmd == .Wider { std.num.min(w + 16, 400) } else { std.num.max(w, 56) - 16 }
+            }
+            s.rev += 1
+        }
+        .SortUp => s.sort(false)
+        .SortDown => s.sort(true)
+        .Date => return .StampDate
+        .Time => return .StampTime
+        .CopyAbove => {
+            if s.r > 0 {
+                let raw = s.book.sheet.raw(s.r - 1, s.c)
+                s.begin(true, move raw)
+            }
+        }
+        .CycleRef => {
+            if s.editing && cycle_ref(s.draft, s.caret) is .Some(next) {
+                s.draft = next.0.clone()
+                s.caret = next.1
+            }
+        }
+        .Recalc => s.recalc()
+    }
+    .Nothing
+}
+
+fn State.field_backspace(mut s: State) {
+    if s.on_other {
+        s.other = s.other[0..char_before(s.other, s.other.len())].clone()
+    } else {
+        s.query = s.query[0..char_before(s.query, s.query.len())].clone()
+    }
+}
+
+fn State.field_clear(mut s: State) {
+    if s.on_other { s.other = "" } else { s.query = "" }
+}
+
+fn State.typed(mut s: State, ch: u32, seen: Seen) {
+    s.armed = .None
+    let text = std.text.from_scalar(ch)
+    if s.panel != .Closed {
+        if s.panel == .Options || s.panel == .Format { return }
+        if s.on_other { s.other.push(text) } else { s.query.push(text) }
+        return
+    }
+    if !s.editing {
+        s.begin(false, "")
+        s.follow(seen)
+    }
+    s.insert_text(text)
+}
+
+/// Applies a message and says what has to happen outside the window.
+pub fn update(mut s: State, msg: Msg) -> Effect {
+    s.note = ""
+    match msg {
+        .Key { key, cmd, shift, alt, seen } => return press(mut s, key, cmd, shift, alt, seen)
+        .Click { r, c, extend, edit, seen } => {
+            s.commit()
+            s.select(r, c, extend, seen)
+            if edit { s.begin(true, s.book.sheet.raw(r, c)) }
+        }
+        .Heading { column, index, extend, seen } => {
+            s.commit()
+            if column {
+                s.c = index
+                if !extend { s.ac = index }
+                s.ar = ROWS - 1
+                s.r = 0
+            } else {
+                s.r = index
+                if !extend { s.ar = index }
+                s.ac = COLS - 1
+                s.c = 0
+            }
+        }
+        .Scroll { dr, dc, seen } => {
+            let view = layout(s, seen)
+            s.top = offset(s.top, dr, ROWS - std.num.min(view.rows, ROWS) + 1)
+            s.left = offset(s.left, dc, COLS)
+        }
+        .Do { cmd, seen } => return command(mut s, cmd, seen)
+        .Set { what, seen } => {
+            s.commit()
+            s.settings.change(what)
+            if s.stale && s.settings.auto_calc { s.recalc() }
+            s.follow(seen)
+            return .SaveSettings
+        }
+        .Field { other, .. } => s.on_other = other
+    }
+    .Nothing
+}

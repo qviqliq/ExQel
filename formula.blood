@@ -1,0 +1,495 @@
+namespace exqel
+
+const MAX_NESTING: u64 = 60
+
+struct Parser {
+    src: str
+    at: u64 = 1
+    nesting: u64 = 0
+    broken: bool = false
+}
+
+fn Parser.peek(p: Parser) -> u8 {
+    if p.at < p.src.len() { p.src.byte(p.at) } else { 0 }
+}
+
+fn Parser.skip(mut p: Parser) {
+    while p.peek() == ' ' { p.at += 1 }
+}
+
+/// Consumes `ch` when it comes next.
+fn Parser.eat(mut p: Parser, ch: u8) -> bool {
+    p.skip()
+    if p.peek() != ch { return false }
+    p.at += 1
+    true
+}
+
+/// Evaluates a formula, which starts with `=`.
+pub fn evaluate(mut k: Calc, s: Sheet, raw: str) -> Value {
+    let p = Parser { src: raw.clone() }
+    let out = comparison(mut p, mut k, s)
+    p.skip()
+    if p.broken || p.at < p.src.len() { return .Err(.Syntax) }
+    match move out {
+        .Empty => .Num(0.0)
+        other => move other
+    }
+}
+
+fn number(v: Value) -> Result<f64, Fault> {
+    match v {
+        .Empty => .Ok(0.0)
+        .Num(x) => .Ok(x)
+        .Text(_) => .Err(.Value)
+        .Err(f) => .Err(f)
+    }
+}
+
+fn checked(x: f64) -> Value {
+    if std.f64.is_finite(x) { .Num(x) } else { .Err(.Num) }
+}
+
+fn arithmetic(op: u8, a: Value, b: Value) -> Value {
+    let x = match number(a) { .Ok(x) => x, .Err(f) => return .Err(f) }
+    let y = match number(b) { .Ok(y) => y, .Err(f) => return .Err(f) }
+    if op == '+' { return checked(x + y) }
+    if op == '-' { return checked(x - y) }
+    if op == '*' { return checked(x * y) }
+    if op == '^' { return checked(std.f64.pow(x, y)) }
+    if y == 0.0 { return .Err(.Div0) }
+    checked(x / y)
+}
+
+fn truth(b: bool) -> Value { .Num(if b { 1.0 } else { 0.0 }) }
+
+fn comparison(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
+    p.nesting += 1
+    if p.nesting > MAX_NESTING {
+        p.broken = true
+        p.at = p.src.len()
+        return .Empty
+    }
+    defer p.nesting -= 1
+    let left = joined(mut p, mut k, s)
+    p.skip()
+    let less = p.eat('<')
+    let more = p.eat('>')
+    let same = p.eat('=')
+    if !less && !more && !same { return move left }
+    let right = joined(mut p, mut k, s)
+    if left is .Err(f) { return .Err(f) }
+    if right is .Err(f) { return .Err(f) }
+    // -1, 0 or 1: numbers by value, anything with text by its shown form.
+    let order: i64 = match (number(left), number(right)) {
+        (.Ok(x), .Ok(y)) => if x < y { -1 } else if x > y { 1 } else { 0 }
+        _ => if left.show() == right.show() { 0 } else if text_before(left.show(), right.show()) { -1 } else { 1 }
+    }
+    if less && more { return truth(order != 0) }
+    truth((less && order < 0) || (more && order > 0) || (same && order == 0))
+}
+
+fn text_before(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+fn joined(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
+    let v = sum(mut p, mut k, s)
+    while p.eat('&') {
+        let w = sum(mut p, mut k, s)
+        v = if v is .Err(f) { .Err(f) } else if w is .Err(f) { .Err(f) } else { .Text("${v.show()}${w.show()}") }
+    }
+    move v
+}
+
+fn sum(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
+    let v = term(mut p, mut k, s)
+    loop {
+        p.skip()
+        let op = p.peek()
+        if op != '+' && op != '-' { break }
+        p.at += 1
+        let w = term(mut p, mut k, s)
+        v = arithmetic(op, v, w)
+    }
+    move v
+}
+
+fn term(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
+    let v = power(mut p, mut k, s)
+    loop {
+        p.skip()
+        let op = p.peek()
+        if op != '*' && op != '/' { break }
+        p.at += 1
+        let w = power(mut p, mut k, s)
+        v = arithmetic(op, v, w)
+    }
+    move v
+}
+
+fn power(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
+    let v = signed(mut p, mut k, s)
+    while p.eat('^') {
+        let w = signed(mut p, mut k, s)
+        v = arithmetic('^', v, w)
+    }
+    move v
+}
+
+fn signed(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
+    let negative = false
+    loop {
+        if p.eat('-') { negative = !negative } else if !p.eat('+') { break }
+    }
+    let v = primary(mut p, mut k, s)
+    while p.eat('%') { v = arithmetic('/', v, .Num(100.0)) }
+    if negative { arithmetic('-', .Num(0.0), v) } else { move v }
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// A letter of a name: ASCII or any byte of a non-ASCII character, so `СУММ` reads as one word.
+fn is_letter(b: u8) -> bool { (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b >= 128 }
+
+fn primary(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
+    p.skip()
+    let b = p.peek()
+    if b == '(' {
+        p.at += 1
+        let v = comparison(mut p, mut k, s)
+        if !p.eat(')') { p.broken = true }
+        return move v
+    }
+    if b == '"' { return quoted(mut p) }
+    if is_digit(b) || b == '.' {
+        let from = p.at
+        while is_digit(p.peek()) || p.peek() == '.' { p.at += 1 }
+        let parsed = (try std.num.parse_f64(p.src[from..p.at])).ok()
+        if parsed is .Some(x) { return checked(x) }
+        p.broken = true
+        return .Empty
+    }
+    if b == '#' {
+        // A reference that a paste pushed off the sheet.
+        while p.at < p.src.len() && p.peek() != '!' { p.at += 1 }
+        p.at += 1
+        return .Err(.Ref)
+    }
+    if is_letter(b) || b == '$' {
+        if read_ref(mut p) is .Some(at) { return k.value(s, at.0, at.1) }
+        let from = p.at
+        while is_letter(p.peek()) || is_digit(p.peek()) { p.at += 1 }
+        let name = upper(p.src[from..p.at])
+        if !p.eat('(') {
+            p.broken = p.at == from
+            return .Err(.Name)
+        }
+        return call(mut p, mut k, s, name)
+    }
+    p.broken = true
+    .Empty
+}
+
+fn quoted(mut p: Parser) -> Value {
+    p.at += 1
+    let from = p.at
+    while p.at < p.src.len() && p.peek() != '"' { p.at += 1 }
+    if p.at >= p.src.len() {
+        p.broken = true
+        return .Empty
+    }
+    let text = p.src[from..p.at].clone()
+    p.at += 1
+    .Text(move text)
+}
+
+/// Reads `B7` or `$B$7` as `(row, column)`; leaves the parser in place when the text is not a cell.
+fn read_ref(mut p: Parser) -> Option<(u64, u64)> {
+    p.skip()
+    let at = p.at
+    let _ = p.eat('$')
+    let letter = p.peek()
+    let c: u64 = if letter >= 'A' && letter <= 'Z' {
+        (letter - 'A').to_u64()
+    } else if letter >= 'a' && letter <= 'z' {
+        (letter - 'a').to_u64()
+    } else {
+        p.at = at
+        return .None
+    }
+    p.at += 1
+    let _ = p.eat('$')
+    let row: u64 = 0
+    let digits: u64 = 0
+    while is_digit(p.peek()) && digits < 5 {
+        row = row * 10 + (p.peek() - '0').to_u64()
+        digits += 1
+        p.at += 1
+    }
+    if digits == 0 || row == 0 || row > ROWS || is_letter(p.peek()) || is_digit(p.peek()) {
+        p.at = at
+        return .None
+    }
+    .Some((row - 1, c))
+}
+
+/// Upper-cases Latin and Russian letters.
+pub fn upper(name: str) -> str {
+    let out = ""
+    for ch in name.chars() {
+        let u: u32 = ch
+        let big: u32 = if u >= 'a' && u <= 'z' {
+            u - 32
+        } else if u >= 0x430 && u <= 0x44F {
+            u - 32
+        } else if u == 0x451 || u == 0x401 {
+            0x415
+        } else {
+            u
+        }
+        out.push(std.text.from_scalar(big))
+    }
+    move out
+}
+
+/// Arguments of one call: each argument is a single value or a whole range.
+struct Args {
+    values: Vec<Value>
+    starts: Vec<u64>
+    ranged: Vec<bool>
+}
+
+fn arguments(mut p: Parser, mut k: Calc, s: Sheet) -> Args {
+    let a = Args { values: [], starts: [], ranged: [] }
+    if p.eat(')') { return move a }
+    loop {
+        a.starts.push(a.values.len())
+        let before = p.at
+        let is_range = false
+        if read_ref(mut p) is .Some(first) {
+            if p.eat(':') {
+                if read_ref(mut p) is .Some(last) {
+                    is_range = true
+                    for r in std.num.min(first.0, last.0)..=std.num.max(first.0, last.0) {
+                        for c in std.num.min(first.1, last.1)..=std.num.max(first.1, last.1) {
+                            a.values.push(k.value(s, r, c))
+                        }
+                    }
+                } else {
+                    p.broken = true
+                }
+            } else {
+                p.at = before
+            }
+        }
+        if !is_range { a.values.push(comparison(mut p, mut k, s)) }
+        a.ranged.push(is_range)
+        if p.eat(';') || p.eat(',') { continue }
+        if !p.eat(')') { p.broken = true }
+        break
+    }
+    move a
+}
+
+fn call(mut p: Parser, mut k: Calc, s: Sheet, name: str) -> Value {
+    let a = arguments(mut p, mut k, s)
+    if p.broken { return .Empty }
+    let count = a.starts.len()
+    if name == "IF" || name == "ЕСЛИ" {
+        if count < 2 || count > 3 || a.ranged.contains(true) { return .Err(.Value) }
+        return match number(a.values[0]) {
+            .Err(f) => .Err(f)
+            .Ok(x) => if x != 0.0 { a.values[1].clone() } else if count == 3 { a.values[2].clone() } else { .Num(0.0) }
+        }
+    }
+    if name == "ABS" || name == "SQRT" || name == "КОРЕНЬ" {
+        if count != 1 || a.ranged[0] { return .Err(.Value) }
+        return match number(a.values[0]) {
+            .Err(f) => .Err(f)
+            .Ok(x) => if name == "ABS" { .Num(std.f64.abs(x)) } else { checked(std.f64.sqrt(x)) }
+        }
+    }
+    if name == "ROUND" || name == "ОКРУГЛ" {
+        if count < 1 || count > 2 || a.ranged.contains(true) { return .Err(.Value) }
+        let x = match number(a.values[0]) { .Ok(x) => x, .Err(f) => return .Err(f) }
+        let places: f64 = if count == 2 {
+            match number(a.values[1]) { .Ok(n) => n, .Err(f) => return .Err(f) }
+        } else {
+            0.0
+        }
+        let scale = std.f64.pow(10.0, std.f64.round(places))
+        return checked(std.f64.round(x * scale) / scale)
+    }
+    let total = 0.0
+    let found: u64 = 0
+    let low = 0.0
+    let high = 0.0
+    let counting = name == "COUNT" || name == "СЧЕТ"
+    let known = counting || name == "SUM" || name == "СУММ" || name == "AVERAGE" || name == "СРЗНАЧ"
+        || name == "MIN" || name == "МИН" || name == "MAX" || name == "МАКС"
+    if !known { return .Err(.Name) }
+    for i in 0..count {
+        let end = if i + 1 < count { a.starts[i + 1] } else { a.values.len() }
+        for j in a.starts[i]..end {
+            let x: f64 = match a.values[j] {
+                .Num(x) => x
+                .Empty => continue
+                // Text in a range is skipped, as in a spreadsheet; typed as an argument it is an error.
+                .Text(_) => if a.ranged[i] || counting { continue } else { return .Err(.Value) }
+                .Err(f) => if counting { continue } else { return .Err(f) }
+            }
+            low = if found == 0 { x } else { std.f64.min(low, x) }
+            high = if found == 0 { x } else { std.f64.max(high, x) }
+            total += x
+            found += 1
+        }
+    }
+    if counting { return .Num(found.to_f64()) }
+    if name == "SUM" || name == "СУММ" { return checked(total) }
+    if name == "MIN" || name == "МИН" { return .Num(low) }
+    if name == "MAX" || name == "МАКС" { return .Num(high) }
+    if found == 0 { return .Err(.Div0) }
+    checked(total / found.to_f64())
+}
+
+/// Moves the relative references of a formula by `dr` rows and `dc` columns, as a paste does.
+/// `$` pins a row or a column. A reference pushed off the sheet becomes `#REF!`.
+pub fn shift_formula(raw: str, dr: i64, dc: i64) -> str {
+    if !raw.starts_with("=") { return raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i: u64 = 0
+    let quoting = false
+    while i < n {
+        let b = raw.byte(i)
+        if b == '"' { quoting = !quoting }
+        if quoting || !(is_letter(b) || b == '$') {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n && (is_letter(raw.byte(j)) || is_digit(raw.byte(j)) || raw.byte(j) == '$') { j += 1 }
+        shift_word(mut out, raw[i..j], dr, dc)
+        i = j
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? raw.clone()
+}
+
+fn shift_word(mut out: std.bytes.Bytes, word: str, dr: i64, dc: i64) {
+    let p = Parser { src: word.clone(), at: 0 }
+    if read_ref(mut p) is .None || p.at != word.len() {
+        out.push_str(word)
+        return
+    }
+    let pin_col = word.byte(0) == '$'
+    let start: u64 = if pin_col { 1 } else { 0 }
+    let pin_row = word.byte(start + 1) == '$'
+    p.at = 0
+    let at = read_ref(mut p) ?? (0, 0)
+    let r = at.0.to_i64() + (if pin_row { 0 } else { dr })
+    let c = at.1.to_i64() + (if pin_col { 0 } else { dc })
+    if r < 0 || r >= ROWS.to_i64() || c < 0 || c >= COLS.to_i64() {
+        out.push_str("#REF!")
+        return
+    }
+    if pin_col { out.push_byte('$') }
+    out.push_str(col_name(c.to_u64()))
+    if pin_row { out.push_byte('$') }
+    out.push_i64(r + 1)
+}
+
+/// Renumbers references after `count` rows (or columns) were inserted at `at`, or deleted when
+/// `count` is negative. A reference into a deleted line becomes `#REF!`; the end of a range
+/// shrinks instead.
+pub fn adjust_formula(raw: str, rows: bool, at: u64, count: i64) -> str {
+    if !raw.starts_with("=") { return raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i: u64 = 0
+    let quoting = false
+    while i < n {
+        let b = raw.byte(i)
+        if b == '"' { quoting = !quoting }
+        if quoting || !(is_letter(b) || b == '$') {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n && (is_letter(raw.byte(j)) || is_digit(raw.byte(j)) || raw.byte(j) == '$') { j += 1 }
+        let starts_range = j < n && raw.byte(j) == ':'
+        let ends_range = i > 0 && raw.byte(i - 1) == ':'
+        adjust_word(mut out, raw[i..j], rows, at, count, starts_range, ends_range)
+        i = j
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? raw.clone()
+}
+
+fn adjust_word(mut out: std.bytes.Bytes, word: str, rows: bool, at: u64, count: i64, starts_range: bool, ends_range: bool) {
+    let p = Parser { src: word.clone(), at: 0 }
+    let parsed = read_ref(mut p)
+    if parsed is .None || p.at != word.len() {
+        out.push_str(word)
+        return
+    }
+    let found = parsed ?? (0, 0)
+    let pin_col = word.byte(0) == '$'
+    let start: u64 = if pin_col { 1 } else { 0 }
+    let pin_row = word.byte(start + 1) == '$'
+    let r = found.0.to_i64()
+    let c = found.1.to_i64()
+    let line = if rows { r } else { c }
+    let moved = line
+    let first = at.to_i64()
+    if count > 0 {
+        if line >= first { moved = line + count }
+    } else if line >= first - count {
+        moved = line + count
+    } else if line >= first {
+        if starts_range {
+            moved = first
+        } else if ends_range {
+            moved = first - 1
+        } else {
+            moved = -1
+        }
+    }
+    if rows { r = moved } else { c = moved }
+    if r < 0 || r >= ROWS.to_i64() || c < 0 || c >= COLS.to_i64() {
+        out.push_str("#REF!")
+        return
+    }
+    if pin_col { out.push_byte('$') }
+    out.push_str(col_name(c.to_u64()))
+    if pin_row { out.push_byte('$') }
+    out.push_i64(r + 1)
+}
+
+/// F4: cycles the reference that ends at `caret` through `A1`, `$A$1`, `A$1`, `$A1`.
+pub fn cycle_ref(text: str, caret: u64) -> Option<(str, u64)> {
+    let from = caret
+    while from > 0 && (is_letter(text.byte(from - 1)) || is_digit(text.byte(from - 1)) || text.byte(from - 1) == '$') { from -= 1 }
+    let word = text[from..caret].clone()
+    let p = Parser { src: word.clone(), at: 0 }
+    let parsed = read_ref(mut p)
+    if parsed is .None || p.at != word.len() { return .None }
+    let found = parsed ?? (0, 0)
+    let pin_col = word.byte(0) == '$'
+    let start: u64 = if pin_col { 1 } else { 0 }
+    let pin_row = word.byte(start + 1) == '$'
+    let (col_next, row_next) = match (pin_col, pin_row) {
+        (false, false) => (true, true)
+        (true, true) => (false, true)
+        (false, true) => (true, false)
+        _ => (false, false)
+    }
+    let made = "${if col_next { "$$" } else { "" }}${col_name(found.1)}${if row_next { "$$" } else { "" }}${found.0 + 1}"
+    let end = from + made.len()
+    .Some(("${text[0..from]}$made${text[caret..text.len()]}", end))
+}
