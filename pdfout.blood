@@ -1,0 +1,126 @@
+namespace exqel
+
+// `.pdf`: one embedded TrueType font, addressed by glyph number so that any alphabet works.
+
+fn num(x: f64) -> str { exact_text(std.f64.round(x * 100.0) / 100.0) }
+
+fn channel(color: u32, shift: u32) -> str { num(((color >> shift) & 255).to_f64() / 255.0) }
+
+fn pdf_rgb(color: u32) -> str { "${channel(color, 16)} ${channel(color, 8)} ${channel(color, 0)}" }
+
+fn hex4(v: u64) -> str {
+    let all = hex6(v.to_u32())
+    all[2..6].clone()
+}
+
+/// Glyphs in use, with the character each one stands for.
+struct Used {
+    seen: Map<u64, u32>
+    order: Vec<u64>
+}
+
+fn page_content(p: Page, f: Font, mut used: Used) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in p.fills { out.push_str("${pdf_rgb(b.color)} rg ${num(b.x)} ${num(PAGE_H - b.y - b.h)} ${num(b.w)} ${num(b.h)} re f\n") }
+    out.push_str("0.25 w\n")
+    for b in p.borders { out.push_str("${pdf_rgb(b.color)} RG ${num(b.x)} ${num(PAGE_H - b.y - b.h)} ${num(b.w)} ${num(b.h)} re S\n") }
+    for label in p.labels {
+        let glyphs = ""
+        for ch in label.text.chars() {
+            let code: u32 = ch
+            let g = f.glyph(code)
+            if !used.seen.contains(g) {
+                used.seen.insert(g, code)
+                used.order.push(g)
+            }
+            glyphs.push(hex4(g))
+        }
+        // Bold is the same font with its outline stroked.
+        let mode = if label.bold { "2 Tr 0.3 w ${pdf_rgb(label.color)} RG" } else { "0 Tr" }
+        out.push_str("q ${num(label.left)} ${num(PAGE_H - label.y - 5.0)} ${num(label.room)} 16 re W n BT /F1 ${num(TEXT_SIZE)} Tf $mode ${pdf_rgb(label.color)} rg ${num(label.x)} ${num(PAGE_H - label.y)} Td <$glyphs> Tj ET Q\n")
+    }
+    for b in p.rules { out.push_str("${pdf_rgb(b.color)} rg ${num(b.x)} ${num(PAGE_H - b.y - b.h)} ${num(b.w)} ${num(b.h)} re f\n") }
+    let text = (try std.bytes.to_str(out.view_of())).ok() ?? ""
+    move text
+}
+
+fn push_text(mut out: Vec<u8>, text: str) {
+    for i in 0..text.len() { out.push(text.byte(i)) }
+}
+
+/// Object `n`, with its offset noted for the cross-reference table.
+fn object(mut out: Vec<u8>, mut offsets: Vec<u64>, n: u64, body: str) {
+    offsets[n - 1] = out.len()
+    push_text(mut out, "$n 0 obj\n$body\nendobj\n")
+}
+
+fn stream(mut out: Vec<u8>, mut offsets: Vec<u64>, n: u64, extra: str, data: [u8]) {
+    let packed = std.compress.deflate.deflate_zlib(data)
+    offsets[n - 1] = out.len()
+    push_text(mut out, "$n 0 obj\n<< /Length ${packed.len()} /Filter /FlateDecode$extra >>\nstream\n")
+    for i in 0..packed.len() { out.push(packed[i]) }
+    push_text(mut out, "\nendstream\nendobj\n")
+}
+
+fn text_stream(mut out: Vec<u8>, mut offsets: Vec<u64>, n: u64, text: str) {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    stream(mut out, mut offsets, n, "", bytes.view_of())
+}
+
+/// Lets a reader copy and search the text: which character each glyph is.
+fn to_unicode(used: Used) -> str {
+    let map = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /ExQel def /CMapType 2 def\n1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+    let total = used.order.len()
+    let from: u64 = 0
+    while from < total {
+        let count = std.num.min(100, total - from)
+        map.push("$count beginbfchar\n")
+        for i in from..from + count {
+            let g = used.order[i]
+            let code = used.seen.get_cloned(g) ?? 63
+            map.push("<${hex4(g)}> <${hex4(code.to_u64())}>\n")
+        }
+        map.push("endbfchar\n")
+        from += count
+    }
+    map.push("endcmap CMapName currentdict /CMap defineresource pop end end\n")
+    move map
+}
+
+pub fn write_pdf(b: Book, f: Font) -> Vec<u8> {
+    let pages = paginate(b, f)
+    let used = Used { seen: Map.new(), order: [] }
+    let count = 7 + 2 * pages.len()
+    let offsets: Vec<u64> = []
+    for _ in 0..count { offsets.push(0) }
+    let out: Vec<u8> = []
+    push_text(mut out, "%PDF-1.5\n")
+    let kids = ""
+    for i in 0..pages.len() {
+        let content = page_content(pages[i], f, mut used)
+        let page_id = 8 + 2 * i
+        kids.push("$page_id 0 R ")
+        object(mut out, mut offsets, page_id, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${num(PAGE_W)} ${num(PAGE_H)}] /Resources << /Font << /F1 3 0 R >> >> /Contents ${page_id + 1} 0 R >>")
+        text_stream(mut out, mut offsets, page_id + 1, content)
+    }
+    object(mut out, mut offsets, 1, "<< /Type /Catalog /Pages 2 0 R >>")
+    object(mut out, mut offsets, 2, "<< /Type /Pages /Count ${pages.len()} /Kids [$kids] >>")
+    object(mut out, mut offsets, 3, "<< /Type /Font /Subtype /Type0 /BaseFont /ExQelFont /Encoding /Identity-H /DescendantFonts [4 0 R] /ToUnicode 7 0 R >>")
+    let widths = ""
+    for g in used.order { widths.push("$g [${f.advance(g)}] ") }
+    object(mut out, mut offsets, 4, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ExQelFont /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 5 0 R /CIDToGIDMap /Identity /W [$widths] >>")
+    object(mut out, mut offsets, 5, "<< /Type /FontDescriptor /FontName /ExQelFont /Flags 32 /FontBBox [${f.thousandths(f.bbox[0])} ${f.thousandths(f.bbox[1])} ${f.thousandths(f.bbox[2])} ${f.thousandths(f.bbox[3])}] /ItalicAngle 0 /Ascent ${f.thousandths(f.ascent)} /Descent ${f.thousandths(f.descent)} /CapHeight ${f.thousandths(f.ascent)} /StemV 80 /FontFile2 6 0 R >>")
+    stream(mut out, mut offsets, 6, " /Length1 ${f.data.len()}", f.data.view_of())
+    text_stream(mut out, mut offsets, 7, to_unicode(used))
+    let xref = out.len()
+    push_text(mut out, "xref\n0 ${count + 1}\n0000000000 65535 f \n")
+    for at in offsets {
+        let digits = "$at"
+        let padded = ""
+        for _ in digits.len()..10 { padded.push("0") }
+        push_text(mut out, "$padded$digits 00000 n \n")
+    }
+    push_text(mut out, "trailer\n<< /Size ${count + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    move out
+}

@@ -1,0 +1,97 @@
+namespace exqel
+
+// Just enough TrueType to measure text and to find the glyph of a character.
+
+fn be16(d: [u8], at: u64) -> u64 { if at + 2 <= d.len() { d[at].to_u64() * 256 + d[at + 1].to_u64() } else { 0 } }
+
+fn be32(d: [u8], at: u64) -> u64 { be16(d, at) * 65536 + be16(d, at + 2) }
+
+fn signed16(d: [u8], at: u64) -> i64 {
+    let v = be16(d, at).to_i64()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+pub struct Font {
+    pub data: Vec<u8>
+    pub units: u64
+    pub ascent: i64
+    pub descent: i64
+    pub bbox: [i64; 4]
+    hmtx: u64
+    metrics: u64
+    map: u64
+}
+
+fn table(d: [u8], tag: str) -> u64 {
+    for i in 0..be16(d, 4) {
+        let at = 12 + 16 * i
+        if at + 16 > d.len() { break }
+        if d[at] == tag.byte(0) && d[at + 1] == tag.byte(1) && d[at + 2] == tag.byte(2) && d[at + 3] == tag.byte(3) { return be32(d, at + 8) }
+    }
+    0
+}
+
+pub fn Font.parse(data: Vec<u8>) -> Option<Font> {
+    let d = data.view_of()
+    let head = table(d, "head")
+    let hhea = table(d, "hhea")
+    let hmtx = table(d, "hmtx")
+    let cmap = table(d, "cmap")
+    if head == 0 || hhea == 0 || hmtx == 0 || cmap == 0 { return .None }
+    let map: u64 = 0
+    for i in 0..be16(d, cmap + 2) {
+        let rec = cmap + 4 + 8 * i
+        let sub = cmap + be32(d, rec + 4)
+        if be16(d, rec) == 3 && be16(d, rec + 2) == 1 && be16(d, sub) == 4 { map = sub }
+    }
+    let units = be16(d, head + 18)
+    if map == 0 || units == 0 { return .None }
+    let ascent = signed16(d, hhea + 4)
+    let descent = signed16(d, hhea + 6)
+    let bbox: [i64; 4] = [signed16(d, head + 36), signed16(d, head + 38), signed16(d, head + 40), signed16(d, head + 42)]
+    let metrics = be16(d, hhea + 34)
+    .Some(Font { data: data.view_of().to_vec(), units, ascent, descent, bbox, hmtx, metrics, map })
+}
+
+/// The glyph drawing character `code`, 0 when the font has none.
+pub fn Font.glyph(f: Font, code: u32) -> u64 {
+    let d = f.data.view_of()
+    let c = code.to_u64()
+    if c > 0xFFFF { return 0 }
+    let segments = be16(d, f.map + 6) / 2
+    let ends = f.map + 14
+    let starts = ends + 2 * segments + 2
+    let deltas = starts + 2 * segments
+    let offsets = deltas + 2 * segments
+    for i in 0..segments {
+        if be16(d, ends + 2 * i) < c { continue }
+        let start = be16(d, starts + 2 * i)
+        if start > c { return 0 }
+        let delta = be16(d, deltas + 2 * i)
+        let offset = be16(d, offsets + 2 * i)
+        if offset == 0 { return (c + delta) % 65536 }
+        let g = be16(d, offsets + 2 * i + offset + 2 * (c - start))
+        return if g == 0 { 0 } else { (g + delta) % 65536 }
+    }
+    0
+}
+
+/// The advance of a glyph in thousandths of the text size.
+pub fn Font.advance(f: Font, glyph: u64) -> u64 {
+    if f.metrics == 0 { return 500 }
+    let i = std.num.min(glyph, f.metrics - 1)
+    be16(f.data.view_of(), f.hmtx + 4 * i) * 1000 / f.units
+}
+
+/// A length given in font units, in thousandths of the text size.
+pub fn Font.thousandths(f: Font, v: i64) -> i64 { v * 1000 / f.units.to_i64() }
+
+/// The width of `text` set at `size` points.
+pub fn Font.measure(f: Font, text: str, size: f64) -> f64 {
+    let total: u64 = 0
+    for ch in text.chars() {
+        let code: u32 = ch
+        total += f.advance(f.glyph(code))
+    }
+    total.to_f64() * size / 1000.0
+}

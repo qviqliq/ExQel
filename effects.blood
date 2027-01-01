@@ -42,10 +42,35 @@ pub fn open_state(move path: str, settings: Settings) -> Option<State> needs { s
     .Some(move s)
 }
 
-pub fn save(mut s: State, move path: str) needs { std.sys.Fs } {
+/// The first of these fonts that is there; they all carry Cyrillic.
+fn load_font() -> Option<Font> needs { std.sys.Fs } {
+    for path in ["C:\\Windows\\Fonts\\arial.ttf", "C:\\Windows\\Fonts\\segoeui.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"] {
+        if read_bytes(path) is .Some(data) && Font.parse(data) is .Some(font) { return .Some(move font) }
+    }
+    .None
+}
+
+/// `.pdf` and `.xps` are pictures of the book: the book itself stays as it was.
+fn export(mut s: State, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(font) = load_font() else {
+        s.note = "Не найден шрифт для печати (Arial)"
+        return false
+    }
+    let data = if extension(path) == "PDF" { Option<Vec<u8>>.Some(write_pdf(s.book, font)) } else { write_xps(s.book, font) }
+    if data is .Some(bytes) && write_bytes(path, bytes) {
+        s.note = "Экспортировано в $path"
+        return true
+    }
+    s.note = "Не удалось сохранить $path"
+    false
+}
+
+/// Says whether the file was written.
+pub fn save(mut s: State, move path: str) -> bool needs { std.sys.Fs } {
+    if extension(path) == "PDF" || extension(path) == "XPS" { return export(mut s, path) }
     let .Some(data) = encode(s.book, path) else {
         s.note = "В этот формат ExQel не сохраняет: выберите другое расширение"
-        return
+        return false
     }
     if write_bytes(path, data) {
         if std.sys.Fs.exists(spare_path(s.path)) ?? false {
@@ -57,8 +82,10 @@ pub fn save(mut s: State, move path: str) needs { std.sys.Fs } {
         let ext = extension(path)
         s.note = if ext == "CSV" || ext == "TXT" || ext == "PRN" || ext == "DIF" || ext == "SLK" || ext == "DBF" { "Сохранено: только текущий лист, без оформления" } else { "Сохранено в $path" }
         s.path = move path
+        true
     } else {
         s.note = "Не удалось сохранить $path"
+        false
     }
 }
 

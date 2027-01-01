@@ -1,0 +1,62 @@
+namespace exqel
+
+// `.xps`: a ZIP package of fixed pages that name their font and place every string.
+
+const XPS_NS: str = "http://schemas.microsoft.com/xps/2005/06"
+const XPS_RELS: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+/// Page units are 1/96 of an inch.
+fn px(points: f64) -> str { exact_text(std.f64.round(points * 96.0 / 0.72) / 100.0) }
+
+fn rect(b: Box, how: str) -> str {
+    "<Path $how=\"#${hex6(b.color)}\" Data=\"M ${px(b.x)},${px(b.y)} H ${px(b.x + b.w)} V ${px(b.y + b.h)} H ${px(b.x)} Z\"/>"
+}
+
+fn fixed_page(p: Page) -> str {
+    let out = "<FixedPage xmlns=\"$XPS_NS\" Width=\"${px(PAGE_W)}\" Height=\"${px(PAGE_H)}\" xml:lang=\"und\">"
+    for b in p.fills { out.push(rect(b, "Fill")) }
+    for b in p.borders { out.push(rect(b, "Stroke")) }
+    for label in p.labels {
+        // `{}` keeps a leading brace from being read as markup.
+        let lead = if label.text.starts_with("{") { "{}" } else { "" }
+        let bold = if label.bold { " StyleSimulations=\"BoldSimulation\"" } else { "" }
+        out.push("<Canvas Clip=\"M ${px(label.left)},${px(label.y - 11.0)} H ${px(label.left + label.room)} V ${px(label.y + 5.0)} H ${px(label.left)} Z\"><Glyphs Fill=\"#${hex6(label.color)}\" FontUri=\"/Resources/font.ttf\" FontRenderingEmSize=\"${px(TEXT_SIZE)}\" OriginX=\"${px(label.x)}\" OriginY=\"${px(label.y)}\"$bold UnicodeString=\"$lead${escaped(label.text)}\"/></Canvas>")
+    }
+    for b in p.rules { out.push(rect(b, "Fill")) }
+    out.push("</FixedPage>")
+    move out
+}
+
+fn relation(kind: str, target: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"$XPS_RELS\"><Relationship Id=\"R1\" Type=\"$kind\" Target=\"$target\"/></Relationships>"
+}
+
+fn pack(mut a: zip.Archive, path: str, data: [u8]) -> bool {
+    let done = try a.put(path, data, .Deflated)
+    done.is_ok()
+}
+
+fn pack_text(mut a: zip.Archive, path: str, text: str) -> bool {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    pack(mut a, path, bytes.view_of())
+}
+
+pub fn write_xps(b: Book, f: Font) -> Option<Vec<u8>> {
+    let pages = paginate(b, f)
+    let a = zip.Archive.new()
+    let ok = pack_text(mut a, "[Content_Types].xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"fdseq\" ContentType=\"application/vnd.ms-package.xps-fixeddocumentsequence+xml\"/><Default Extension=\"fdoc\" ContentType=\"application/vnd.ms-package.xps-fixeddocument+xml\"/><Default Extension=\"fpage\" ContentType=\"application/vnd.ms-package.xps-fixedpage+xml\"/><Default Extension=\"ttf\" ContentType=\"application/vnd.ms-opentype\"/></Types>")
+    ok = pack_text(mut a, "_rels/.rels", relation("http://schemas.microsoft.com/xps/2005/06/fixedrepresentation", "/FixedDocumentSequence.fdseq")) && ok
+    ok = pack_text(mut a, "FixedDocumentSequence.fdseq", "<FixedDocumentSequence xmlns=\"$XPS_NS\"><DocumentReference Source=\"/Documents/1/FixedDocument.fdoc\"/></FixedDocumentSequence>") && ok
+    let list = ""
+    for i in 0..pages.len() {
+        let n = i + 1
+        list.push("<PageContent Source=\"Pages/$n.fpage\"/>")
+        ok = pack_text(mut a, "Documents/1/Pages/$n.fpage", fixed_page(pages[i])) && ok
+        ok = pack_text(mut a, "Documents/1/Pages/_rels/$n.fpage.rels", relation("http://schemas.microsoft.com/xps/2005/06/required-resource", "/Resources/font.ttf")) && ok
+    }
+    ok = pack_text(mut a, "Documents/1/FixedDocument.fdoc", "<FixedDocument xmlns=\"$XPS_NS\">$list</FixedDocument>") && ok
+    ok = pack(mut a, "Resources/font.ttf", f.data.view_of()) && ok
+    if !ok { return .None }
+    .Some(a.to_bytes())
+}

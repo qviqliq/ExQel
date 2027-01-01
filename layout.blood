@@ -1,0 +1,113 @@
+namespace exqel
+
+// Cuts the sheets into pages for `.pdf` and `.xps`. Lengths are in points, from the top left.
+
+pub const PAGE_W: f64 = 595.0
+pub const PAGE_H: f64 = 842.0
+const MARGIN: f64 = 42.0
+const PRINT_ROW: f64 = 15.0
+pub const TEXT_SIZE: f64 = 10.0
+const MAX_PAGES: u64 = 500
+
+pub struct Box {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub color: u32
+}
+
+pub struct Label {
+    pub x: f64
+    /// The baseline.
+    pub y: f64
+    pub text: str
+    pub color: u32
+    pub bold: bool
+    /// The left edge and width the text is cut off at.
+    pub left: f64
+    pub room: f64
+}
+
+pub struct Page {
+    pub fills: Vec<Box>
+    /// Thin grey cell borders.
+    pub borders: Vec<Box>
+    pub labels: Vec<Label>
+    /// Underlines and strike-throughs.
+    pub rules: Vec<Box>
+}
+
+/// Column numbers at which each strip of pages begins, ending with the number of columns.
+fn strips(b: Book, tab: u64, cols: u64) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let used: f64 = 0.0
+    for c in 0..cols {
+        let w = std.f64.min(width_in(b, tab, c).to_f64() * 0.75, PAGE_W - 2.0 * MARGIN)
+        if used + w > PAGE_W - 2.0 * MARGIN && used > 0.0 {
+            out.push(c)
+            used = 0.0
+        }
+        used += w
+    }
+    out.push(cols)
+    move out
+}
+
+fn place(b: Book, mut k: Calc, f: Font, tab: u64, r: u64, c: u64, x: f64, y: f64, w: f64, mut page: Page) {
+    page.borders.push(Box { x, y, w, h: PRINT_ROW, color: 0xD0D0D0 })
+    let cell = cell_out(b, mut k, tab, r, c)
+    let style = cell.style
+    if field(style, FILL) != 0 { page.fills.push(Box { x, y, w, h: PRINT_ROW, color: export_color(field(style, FILL), false) }) }
+    if cell.text.is_empty() { return }
+    let color: u32 = if field(style, INK) != 0 { export_color(field(style, INK), true) } else { 0 }
+    let bold = style & BOLD != 0
+    let width = f.measure(cell.text, TEXT_SIZE)
+    let side = field(style, ALIGN)
+    let right = side == 3 || side == 0 && cell.number is .Some(_)
+    let start = if side == 2 { x + (w - width) / 2.0 } else if right { x + w - 2.0 - width } else { x + 2.0 }
+    let text = cell.text.clone()
+    // A number that does not fit would be read wrong: show marks instead, as Excel does.
+    if cell.number is .Some(_) && width > w - 2.0 {
+        text = "###"
+        start = x + 2.0
+        width = f.measure(text, TEXT_SIZE)
+    }
+    start = std.f64.max(start, x + 2.0)
+    let shown = std.f64.min(width, x + w - start)
+    if style & UNDERLINE != 0 { page.rules.push(Box { x: start, y: y + PRINT_ROW - 2.5, w: shown, h: 0.6, color }) }
+    if style & STRIKE != 0 { page.rules.push(Box { x: start, y: y + PRINT_ROW - 7.0, w: shown, h: 0.6, color }) }
+    page.labels.push(Label { x: start, y: y + PRINT_ROW - 4.0, text, color, bold, left: x, room: w })
+}
+
+/// The pages of every sheet that holds something: down first, then across.
+pub fn paginate(b: Book, f: Font) -> Vec<Page> {
+    let pages: Vec<Page> = []
+    let k = Calc.new()
+    let per_page = ((PAGE_H - 2.0 * MARGIN) / PRINT_ROW).to_u64()
+    for tab in tab_indices(b) {
+        let (rows, cols) = used_of(ids_of(b, tab))
+        if rows == 0 { continue }
+        let cuts = strips(b, tab, cols)
+        for s in 0..cuts.len() - 1 {
+            let first: u64 = 0
+            while first < rows && pages.len() < MAX_PAGES {
+                let page = Page { fills: [], borders: [], labels: [], rules: [] }
+                for r in first..std.num.min(rows, first + per_page) {
+                    let y = MARGIN + (r - first).to_f64() * PRINT_ROW
+                    let x = MARGIN
+                    for c in cuts[s]..cuts[s + 1] {
+                        let w = std.f64.min(width_in(b, tab, c).to_f64() * 0.75, PAGE_W - 2.0 * MARGIN)
+                        place(b, mut k, f, tab, r, c, x, y, w, mut page)
+                        x += w
+                    }
+                }
+                // As in Excel, a page with nothing on it is not printed.
+                if !page.labels.is_empty() || !page.fills.is_empty() { pages.push(move page) }
+                first += per_page
+            }
+        }
+    }
+    if pages.is_empty() { pages.push(Page { fills: [], borders: [], labels: [], rules: [] }) }
+    move pages
+}
