@@ -66,10 +66,32 @@ pub fn handle(mut s: State, msg: Msg, host: u64, settings_file: str) -> bool nee
     true
 }
 
+fn convert(move from: str, move to: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(from) ?? false) {
+        std.sys.Stdio.eprintln("exqel: no such file: $from")
+        return 1
+    }
+    match open_state(move from, Settings {}) {
+        .Some(state) => {
+            let s = move state
+            s.rev += 1
+            save(mut s, move to)
+            std.sys.Stdio.eprintln(s.note)
+            if s.dirty() { 1 } else { 0 }
+        }
+        .None => {
+            std.sys.Stdio.eprintln("exqel: cannot read the file")
+            1
+        }
+    }
+}
+
 /// `exqel [file]`: a `.exqel` workbook or a `.csv` table, `table.exqel` by default.
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live } {
         let args = std.os.args()
+        // `exqel --convert in out` changes the format of a file without opening a window.
+        if args.len() == 3 && args[0] == "--convert" { return convert(args[1].clone(), args[2].clone()) }
         let path = if args.len() > 0 { args[0].clone() } else { "table.exqel" }
         let settings_file = settings_path()
         let opened = open_state(move path, read_settings(settings_file))

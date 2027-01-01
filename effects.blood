@@ -22,7 +22,7 @@ fn read_book(path: str) -> Option<Book> needs { std.sys.Fs } {
 /// Whether saving back to this name keeps everything ExQel knows.
 fn is_own(path: str) -> bool {
     let e = extension(path)
-    e == "EXQEL" || e == "CSV" || e == ""
+    e == "EXQEL" || e == ""
 }
 
 /// Opens `path`, or an unsaved copy left by a window that closed with changes.
@@ -54,7 +54,8 @@ pub fn save(mut s: State, move path: str) needs { std.sys.Fs } {
         }
         s.saved_rev = s.rev
         s.foreign = false
-        s.note = if is_csv(path) { "Сохранено. CSV хранит только один лист без оформления" } else { "Сохранено в $path" }
+        let ext = extension(path)
+        s.note = if ext == "CSV" || ext == "TXT" || ext == "PRN" { "Сохранено: только текущий лист, без оформления" } else { "Сохранено в $path" }
         s.path = move path
     } else {
         s.note = "Не удалось сохранить $path"

@@ -1,0 +1,186 @@
+namespace exqel
+
+// Plain text: .csv .txt .prn, in UTF-8, UTF-16 or Windows-1251.
+
+/// Windows-1251 codes 0x80..0xBF as Unicode.
+const CP1251: [u32; 64] = [
+    0x402, 0x403, 0x201A, 0x453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x409, 0x2039, 0x40A, 0x40C, 0x40B, 0x40F,
+    0x452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x459, 0x203A, 0x45A, 0x45C, 0x45B, 0x45F,
+    0xA0, 0x40E, 0x45E, 0x408, 0xA4, 0x490, 0xA6, 0xA7, 0x401, 0xA9, 0x404, 0xAB, 0xAC, 0xAD, 0xAE, 0x407,
+    0xB0, 0xB1, 0x406, 0x456, 0x491, 0xB5, 0xB6, 0xB7, 0x451, 0x2116, 0x454, 0xBB, 0x458, 0x405, 0x455, 0x457,
+]
+
+pub fn from_cp1251(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..data.len() {
+        let b = data[i]
+        if b < 128 {
+            out.push_byte(b)
+        } else {
+            let u: u32 = if b >= 0xC0 { 0x410 + (b - 0xC0).to_u32() } else { CP1251[(b - 0x80).to_u64()] }
+            out.push_str(std.text.from_scalar(u))
+        }
+    }
+    text_of(out.view_of()) ?? ""
+}
+
+fn from_utf16(data: [u8], big: bool) -> str {
+    let out = ""
+    let i: u64 = 2
+    let high: u32 = 0
+    while i + 1 < data.len() {
+        let a = data[i].to_u32()
+        let b = data[i + 1].to_u32()
+        let u = if big { a * 256 + b } else { b * 256 + a }
+        i += 2
+        if u >= 0xD800 && u < 0xDC00 {
+            high = u
+            continue
+        }
+        if u >= 0xDC00 && u < 0xE000 {
+            if high != 0 { out.push(std.text.from_scalar(0x10000 + (high - 0xD800) * 1024 + (u - 0xDC00))) }
+            high = 0
+            continue
+        }
+        out.push(std.text.from_scalar(u))
+    }
+    move out
+}
+
+/// Text in whatever encoding a spreadsheet program is likely to have written it.
+pub fn decode_text(data: [u8]) -> str {
+    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xFE { return from_utf16(data, false) }
+    if data.len() >= 2 && data[0] == 0xFE && data[1] == 0xFF { return from_utf16(data, true) }
+    match text_of(data) {
+        .Some(text) => if text.starts_with("\u{FEFF}") { text[3..text.len()].clone() } else { move text }
+        .None => from_cp1251(data)
+    }
+}
+
+/// A book of one sheet from rows of plain values.
+pub fn book_of_rows(rows: Vec<Vec<str>>) -> Book {
+    let b = Book.new()
+    for r in 0..rows.len() {
+        if r >= ROWS { break }
+        for c in 0..rows[r].len() {
+            if c < COLS && !rows[r][c].is_empty() { b.sheet.set(r, c, rows[r][c].clone()) }
+        }
+    }
+    move b
+}
+
+/// What a cell shows, as text exports carry it.
+pub fn shown_text(b: Book, mut k: Calc, tab: u64, sheet: Sheet, r: u64, c: u64) -> str {
+    let raw = sheet.raw(r, c)
+    if raw.is_empty() { return "" }
+    match k.value(b, tab, r, c) {
+        .Num(x) => format_value(x, sheet.style(r, c))
+        other => other.show()
+    }
+}
+
+/// `.csv`: the shown values of the shown sheet, as spreadsheet programs export it.
+pub fn write_csv(b: Book) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\u{FEFF}")
+    let (rows, cols) = b.sheet.extent()
+    let k = Calc.new()
+    for r in 0..rows {
+        for c in 0..cols {
+            if c > 0 { out.push_byte(',') }
+            let bytes = std.bytes.of_str(shown_text(b, mut k, b.at, b.sheet, r, c))
+            csv.write_field(mut out, bytes.view_of(), csv.Options.rfc4180())
+        }
+        out.push_str("\r\n")
+    }
+    text_of(out.view_of()) ?? ""
+}
+
+/// `.txt`: the shown values of the shown sheet with tabs between them.
+pub fn write_txt(b: Book) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\u{FEFF}")
+    let (rows, cols) = b.sheet.extent()
+    let k = Calc.new()
+    for r in 0..rows {
+        for c in 0..cols {
+            if c > 0 { out.push_byte('\t') }
+            let text = shown_text(b, mut k, b.at, b.sheet, r, c)
+            out.push_str(text.replace("\t", " ").replace("\n", " "))
+        }
+        out.push_str("\r\n")
+    }
+    text_of(out.view_of()) ?? ""
+}
+
+fn width_of(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// `.prn`: columns padded with spaces; numbers stand on the right.
+pub fn write_prn(b: Book) -> str {
+    let (rows, cols) = b.sheet.extent()
+    let k = Calc.new()
+    let texts: Vec<str> = []
+    let widths: Vec<u64> = Vec.filled(cols, 8)
+    for r in 0..rows {
+        for c in 0..cols {
+            let text = shown_text(b, mut k, b.at, b.sheet, r, c)
+            widths[c] = std.num.max(widths[c], width_of(text) + 1)
+            texts.push(move text)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for r in 0..rows {
+        for c in 0..cols {
+            let text = texts[r * cols + c].clone()
+            let pad = widths[c] - width_of(text)
+            let right = literal(b.sheet.raw(r, c)) is .Num(_) || b.sheet.raw(r, c).starts_with("=")
+            if right { for _ in 0..pad - 1 { out.push_byte(' ') } }
+            out.push_str(text)
+            if right { out.push_byte(' ') } else { for _ in 0..pad { out.push_byte(' ') } }
+        }
+        out.push_str("\r\n")
+    }
+    text_of(out.view_of()) ?? ""
+}
+
+/// `.prn`: a column ends where every line has a space.
+pub fn read_prn(text: str) -> Book {
+    let lines: Vec<Vec<u32>> = []
+    let longest: u64 = 0
+    for line in text.lines() {
+        let chars: Vec<u32> = []
+        for ch in line.chars() {
+            let u: u32 = ch
+            chars.push(u)
+        }
+        longest = std.num.max(longest, chars.len())
+        lines.push(move chars)
+    }
+    let used: Vec<bool> = Vec.filled(longest, false)
+    for line in lines {
+        for i in 0..line.len() {
+            if line[i] != 32 { used[i] = true }
+        }
+    }
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for i in 0..longest {
+        if used[i] && (i == 0 || !used[i - 1]) { starts.push(i) }
+        if used[i] && (i + 1 == longest || !used[i + 1]) { ends.push(i + 1) }
+    }
+    let rows: Vec<Vec<str>> = []
+    for line in lines {
+        let row: Vec<str> = []
+        for f in 0..starts.len() {
+            let piece = ""
+            for i in starts[f]..std.num.min(ends[f], line.len()) { piece.push(std.text.from_scalar(line[i])) }
+            row.push(piece.trim().clone())
+        }
+        rows.push(move row)
+    }
+    book_of_rows(rows)
+}

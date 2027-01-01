@@ -19,21 +19,38 @@ fn bytes_of(text: str) -> Vec<u8> {
     out.view_of().to_vec()
 }
 
-/// `.csv` keeps values and formulas of the shown sheet; any other name keeps everything.
+pub fn is_ooxml(ext: str) -> bool {
+    ext == "XLSX" || ext == "XLSM" || ext == "XLTX" || ext == "XLTM" || ext == "XLAM"
+}
+
+/// The file for `path`, in the format its extension names. `.None` for a format ExQel only reads.
 pub fn encode(b: Book, path: str) -> Option<Vec<u8>> {
-    if is_csv(path) { return .Some(bytes_of(to_csv(b.sheet))) }
-    .Some(bytes_of(to_native(b)))
+    let ext = extension(path)
+    if ext == "CSV" { return .Some(bytes_of(write_csv(b))) }
+    if ext == "TXT" { return .Some(bytes_of(write_txt(b))) }
+    if ext == "PRN" { return .Some(bytes_of(write_prn(b))) }
+    if is_ooxml(ext) { return write_xlsx(b, ext) }
+    if ext == "EXQEL" || ext == "" { return .Some(bytes_of(to_native(b))) }
+    .None
+}
+
+fn one_sheet(move sheet: Sheet) -> Book {
+    let b = Book.new()
+    b.sheet = move sheet
+    move b
 }
 
 pub fn decode(data: [u8], path: str) -> Option<Book> {
-    let text = text_of(data)?
-    if is_csv(path) {
-        let sheet = from_csv(text)?
-        let b = Book.new()
-        b.sheet = move sheet
-        return .Some(move b)
+    let ext = extension(path)
+    // A zip archive, whatever the name says.
+    if is_ooxml(ext) { return read_xlsx(data) }
+    if ext == "CSV" {
+        let sheet = from_csv(decode_text(data))?
+        return .Some(one_sheet(move sheet))
     }
-    from_native(text)
+    if ext == "TXT" { return .Some(book_of_rows(parse_tsv(decode_text(data)))) }
+    if ext == "PRN" { return .Some(read_prn(decode_text(data))) }
+    from_native(text_of(data)?)
 }
 
 const MAGIC: str = "exqel 1"

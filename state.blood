@@ -77,7 +77,6 @@ pub fn State.dirty(s: State) -> bool { s.rev != s.saved_rev }
 pub fn State.recalc(mut s: State) {
     s.shown = Map.new()
     s.stale = false
-    s.borrowed = s.book.sheet.cached.len()
     let calc = Calc.new()
     for id in s.book.sheet.ids() {
         if !s.book.sheet.cells.contains(id) { continue }
@@ -90,6 +89,7 @@ pub fn State.recalc(mut s: State) {
         }
         s.shown.insert(id, move shown)
     }
+    s.borrowed = calc.borrowed
 }
 
 /// Shows sheet `to`.

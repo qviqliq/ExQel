@@ -1,0 +1,399 @@
+namespace exqel
+
+// Office Open XML: .xlsx .xlsm .xltx .xltm .xlam. A zip of XML parts.
+
+fn part(a: zip.Archive, path: str) -> Option<Vec<u8>> {
+    match try a.bytes(path, zip.Options.default()) {
+        .Ok(data) => .Some(move data)
+        .Err(_) => .None
+    }
+}
+
+fn part_events(a: zip.Archive, path: str) -> Option<Vec<Ev>> {
+    let data = part(a, path)?
+    xml_events(data.view_of())
+}
+
+fn shared_strings(events: Vec<Ev>) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = ""
+    let reading = false
+    let phonetic = false
+    for ev in events {
+        match ev {
+            .Open { name, .. } => {
+                if name == "si" { text = "" }
+                if name == "rPh" { phonetic = true }
+                if name == "t" && !phonetic { reading = true }
+            }
+            .Close { name } => {
+                if name == "si" { out.push(text.clone()) }
+                if name == "rPh" { phonetic = false }
+                if name == "t" { reading = false }
+            }
+            .Text(t) => {
+                if reading { text.push(t) }
+            }
+        }
+    }
+    move out
+}
+
+fn color_attr(attrs: Vec<(str, str)>, ink: bool) -> u32 {
+    if attr_of(attrs, "rgb") is .Some(text) && parse_hex(text) is .Some(v) { return nearest_color(v, ink) }
+    0
+}
+
+fn builtin_format(id: u64) -> (u32, u32) {
+    match id {
+        1 => (F_NUMBER, 0)
+        2 => (F_NUMBER, 2)
+        3 => (F_THOUSANDS, 0)
+        4 => (F_THOUSANDS, 2)
+        5 | 6 | 7 | 8 | 42 | 44 => (F_MONEY, 2)
+        9 => (F_PERCENT, 0)
+        10 => (F_PERCENT, 2)
+        11 | 48 => (F_SCIENCE, 2)
+        14 | 15 | 16 | 17 | 22 | 27 | 30 | 36 | 50 | 57 => (F_DATE, 0)
+        18 | 19 | 20 | 21 | 45 | 46 | 47 => (F_TIME, 0)
+        _ => (F_GENERAL, 0)
+    }
+}
+
+/// The styles of `styles.xml`, one packed value per `cellXfs` entry.
+fn cell_styles(events: Vec<Ev>) -> Vec<u32> {
+    let codes: Map<u64, str> = Map.new()
+    let fonts: Vec<u32> = []
+    let fills: Vec<u32> = []
+    let out: Vec<u32> = []
+    let section = ""
+    let style: u32 = 0
+    for ev in events {
+        match ev {
+            .Open { name, attrs } => {
+                if name == "numFmts" || name == "fonts" || name == "fills" || name == "cellXfs" || name == "cellStyleXfs" || name == "dxfs" || name == "borders" {
+                    section = name.clone()
+                }
+                if name == "numFmt" && section == "numFmts" && num_of(attrs, "numFmtId") is .Some(id) {
+                    codes.insert(id, attr_of(attrs, "formatCode") ?? "")
+                }
+                if section == "fonts" {
+                    if name == "font" { style = 0 }
+                    let off = attr_of(attrs, "val") ?? ""
+                    if name == "b" && off != "0" { style |= BOLD }
+                    if name == "u" && off != "none" { style |= UNDERLINE }
+                    if name == "strike" && off != "0" { style |= STRIKE }
+                    if name == "color" { style = with_field(style, INK, color_attr(attrs, true)) }
+                }
+                if section == "fills" {
+                    if name == "fill" { style = 0 }
+                    if name == "patternFill" && (attr_of(attrs, "patternType") ?? "") != "none" { style = 1 }
+                    if name == "fgColor" && style != 0 { style = with_field(0, FILL, color_attr(attrs, false)) }
+                }
+                if section == "cellXfs" {
+                    if name == "xf" {
+                        let id = num_of(attrs, "numFmtId") ?? 0
+                        let (format, places) = match codes.get_cloned(id) {
+                            .Some(code) => format_from_code(code)
+                            .None => builtin_format(id)
+                        }
+                        let font = num_of(attrs, "fontId") ?? 0
+                        let fill = num_of(attrs, "fillId") ?? 0
+                        let made: u32 = with_field(with_field(0, FORMAT, format), DECIMALS, places)
+                        if font < fonts.len() { made |= fonts[font] }
+                        if fill < fills.len() { made |= fills[fill] }
+                        out.push(made)
+                    }
+                    if name == "alignment" && !out.is_empty() {
+                        let side: u32 = match attr_of(attrs, "horizontal") ?? "" {
+                            h => if h == "left" { 1 } else if h == "center" { 2 } else if h == "right" { 3 } else { 0 }
+                        }
+                        let last = out.len() - 1
+                        out[last] = with_field(out[last], ALIGN, side)
+                    }
+                }
+            }
+            .Close { name } => {
+                if name == "font" && section == "fonts" { fonts.push(style) }
+                if name == "fill" && section == "fills" {
+                    // A fill with a pattern but no colour of ours paints nothing.
+                    fills.push(if style == 1 { 0 } else { style })
+                }
+            }
+            .Text(_) => {}
+        }
+    }
+    move out
+}
+
+/// A cell being read from `sheetData`.
+struct Reading {
+    r: u64 = 0
+    c: u64 = 0
+    kind: str
+    style: u64 = 0
+    value: str
+    formula: str
+    has_formula: bool = false
+    shared: Option<u64> = .None
+}
+
+fn read_sheet(events: Vec<Ev>, strings: Vec<str>, styles: Vec<u32>, mut tab: Tab) {
+    let masters: Map<u64, (u64, u64, str)> = Map.new()
+    let cell = Reading { kind: "", value: "", formula: "" }
+    let into = ""
+    let next_r: u64 = 0
+    let next_c: u64 = 0
+    for ev in events {
+        match ev {
+            .Open { name, attrs } => {
+                if name == "col" {
+                    let first = num_of(attrs, "min") ?? 1
+                    let last = num_of(attrs, "max") ?? first
+                    let width = attr_of(attrs, "width") ?? ""
+                    // A width set on "all the remaining columns" is the sheet's default, not data.
+                    if first >= 1 && last < first + 512 && float_of(width) is .Some(w) {
+                        let points = std.num.clamp(std.f64.round(w * 7.0).to_i64(), 24, 4000).to_u32()
+                        for c in first..=last {
+                            if c <= COLS { tab.widths[c - 1] = points }
+                        }
+                    }
+                }
+                if name == "row" {
+                    next_r = (num_of(attrs, "r") ?? next_r + 1)
+                    next_c = 0
+                }
+                if name == "c" {
+                    let place = cell_place(attr_of(attrs, "r") ?? "") ?? (if next_r > 0 { next_r - 1 } else { 0 }, next_c)
+                    cell = Reading { r: place.0, c: place.1, kind: attr_of(attrs, "t") ?? "", style: num_of(attrs, "s") ?? 0, value: "", formula: "" }
+                    next_c = place.1 + 1
+                }
+                if name == "f" {
+                    cell.has_formula = true
+                    if (attr_of(attrs, "t") ?? "") == "shared" { cell.shared = num_of(attrs, "si") }
+                    into = "f"
+                }
+                if name == "v" || name == "t" { into = "v" }
+            }
+            .Text(t) => {
+                if into == "v" { cell.value.push(t) }
+                if into == "f" { cell.formula.push(t) }
+            }
+            .Close { name } => {
+                if name == "f" || name == "v" || name == "t" { into = "" }
+                if name == "c" && cell.r < ROWS && cell.c < COLS {
+                    store(mut tab, cell, strings, styles, mut masters)
+                }
+            }
+        }
+    }
+}
+
+fn store(mut tab: Tab, cell: Reading, strings: Vec<str>, styles: Vec<u32>, mut masters: Map<u64, (u64, u64, str)>) {
+    let style: u32 = if cell.style < styles.len() { styles[cell.style] } else { 0 }
+    if style != 0 { tab.sheet.set_style(cell.r, cell.c, style) }
+    let value: str = if cell.kind == "s" {
+        let index = (try std.num.parse_u64(cell.value)).ok() ?? 0
+        if index < strings.len() { strings[index].clone() } else { "" }
+    } else if cell.kind == "b" {
+        if cell.value == "1" { "TRUE" } else { "FALSE" }
+    } else {
+        cell.value.clone()
+    }
+    let formula = cell.formula.clone()
+    if cell.shared is .Some(id) {
+        if formula.is_empty() {
+            if masters.get_cloned(id) is .Some(m) {
+                formula = shift_formula("=${m.2}", cell.r.to_i64() - m.0.to_i64(), cell.c.to_i64() - m.1.to_i64())
+                if formula.starts_with("=") { formula = formula[1..formula.len()].clone() }
+            }
+        } else {
+            masters.insert(id, (cell.r, cell.c, formula.clone()))
+        }
+    }
+    if cell.has_formula && !formula.is_empty() {
+        // `_xlfn.` marks functions newer than the format.
+        tab.sheet.set(cell.r, cell.c, "=${formula.replace("_xlfn.", "")}")
+        if !value.is_empty() { tab.sheet.cached.insert(cell_id(cell.r, cell.c), move value) }
+    } else if !value.is_empty() {
+        let text = if cell.kind == "s" || cell.kind == "str" || cell.kind == "inlineStr" { as_text_cell(value) } else { move value }
+        tab.sheet.set(cell.r, cell.c, move text)
+    }
+}
+
+/// A target in a `.rels` part, made relative to the archive root.
+fn workbook_target(target: str) -> str {
+    if target.starts_with("/") { target[1..target.len()].clone() } else { "xl/$target" }
+}
+
+pub fn read_xlsx(data: [u8]) -> Option<Book> {
+    let archive = match try zip.Archive.from_bytes(data) {
+        .Ok(a) => a
+        .Err(_) => return .None
+    }
+    let targets: Map<str, str> = Map.new()
+    for ev in part_events(archive, "xl/_rels/workbook.xml.rels")? {
+        if ev is .Open { name, attrs } && name == "Relationship" {
+            targets.insert(attr_of(attrs, "Id") ?? "", attr_of(attrs, "Target") ?? "")
+        }
+    }
+    let strings = match part_events(archive, "xl/sharedStrings.xml") {
+        .Some(events) => shared_strings(events)
+        .None => []
+    }
+    let styles = match part_events(archive, "xl/styles.xml") {
+        .Some(events) => cell_styles(events)
+        .None => []
+    }
+    let tabs: Vec<Tab> = []
+    for ev in part_events(archive, "xl/workbook.xml")? {
+        if ev is .Open { name, attrs } && name == "sheet" {
+            let target = targets.get_cloned(attr_of(attrs, "id") ?? "") ?? ""
+            // Chart sheets and macro sheets have no cells.
+            if !target.contains("worksheets/") { continue }
+            let tab = Tab.new(attr_of(attrs, "name") ?? "Лист")
+            read_sheet(part_events(archive, workbook_target(target))?, strings, styles, mut tab)
+            tabs.push(move tab)
+        }
+    }
+    if tabs.is_empty() { return .None }
+    .Some(Book.from_tabs(move tabs))
+}
+
+const HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+const MAIN_NS: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+const REL_NS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const PKG_NS: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+fn add_part(mut a: zip.Archive, path: str, text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let done = try a.put(path, bytes.view_of(), .Deflated)
+    done.is_ok()
+}
+
+fn workbook_type(ext: str) -> str {
+    if ext == "XLSM" { return "application/vnd.ms-excel.sheet.macroEnabled.main+xml" }
+    if ext == "XLTX" { return "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml" }
+    if ext == "XLTM" { return "application/vnd.ms-excel.template.macroEnabled.main+xml" }
+    if ext == "XLAM" { return "application/vnd.ms-excel.addin.macroEnabled.main+xml" }
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+}
+
+fn styles_part(used: Vec<u32>) -> str {
+    let formats = ""
+    let fonts = "<font><sz val=\"11\"/><name val=\"Calibri\"/></font>"
+    let fills = "<fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill>"
+    let xfs = "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+    let fill_count: u64 = 2
+    for i in 0..used.len() {
+        let style = used[i]
+        let code = code_of_style(style)
+        let number: u64 = 0
+        if !code.is_empty() {
+            number = 164 + i
+            formats.push("<numFmt numFmtId=\"$number\" formatCode=\"${escaped(code)}\"/>")
+        }
+        let font = ""
+        if style & BOLD != 0 { font.push("<b/>") }
+        if style & STRIKE != 0 { font.push("<strike/>") }
+        if style & UNDERLINE != 0 { font.push("<u/>") }
+        font.push("<sz val=\"11\"/>")
+        if field(style, INK) > 0 { font.push("<color rgb=\"FF${hex6(export_color(field(style, INK), true))}\"/>") }
+        fonts.push("<font>$font<name val=\"Calibri\"/></font>")
+        let fill: u64 = 0
+        if field(style, FILL) > 0 {
+            fills.push("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF${hex6(export_color(field(style, FILL), false))}\"/></patternFill></fill>")
+            fill = fill_count
+            fill_count += 1
+        }
+        let side = match field(style, ALIGN) { 1 => "left", 2 => "center", 3 => "right", _ => "" }
+        let align = if side.is_empty() { "" } else { "<alignment horizontal=\"$side\"/>" }
+        xfs.push("<xf numFmtId=\"$number\" fontId=\"${i + 1}\" fillId=\"$fill\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\">$align</xf>")
+    }
+    let numbers = if formats.is_empty() { "" } else { "<numFmts>$formats</numFmts>" }
+    "$HEAD<styleSheet xmlns=\"$MAIN_NS\">$numbers<fonts>$fonts</fonts><fills>$fills</fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs>$xfs</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"
+}
+
+fn sheet_part(b: Book, tab: u64, sheet: Sheet, widths: Vec<u32>, mut k: Calc, mut used: Vec<u32>, mut index: Map<u32, u64>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(HEAD)
+    out.push_str("<worksheet xmlns=\"$MAIN_NS\">")
+    let cols = ""
+    for c in 0..widths.len() {
+        if widths[c] != DEFAULT_WIDTH {
+            cols.push("<col min=\"${c + 1}\" max=\"${c + 1}\" width=\"${widths[c].to_f64() / 7.0}\" customWidth=\"1\"/>")
+        }
+    }
+    if !cols.is_empty() { out.push_str("<cols>$cols</cols>") }
+    out.push_str("<sheetData>")
+    let row: u64 = ROWS
+    for id in sheet.ids() {
+        let r = id / COLS
+        let c = id % COLS
+        if r != row {
+            if row != ROWS { out.push_str("</row>") }
+            out.push_str("<row r=\"${r + 1}\">")
+            row = r
+        }
+        out.push_str("<c r=\"${cell_name(r, c)}\"")
+        let style = sheet.style(r, c)
+        if style != 0 {
+            if !index.contains(style) {
+                used.push(style)
+                index.insert(style, used.len())
+            }
+            out.push_str(" s=\"${index.get_cloned(style) ?? 0}\"")
+        }
+        let raw = sheet.raw(r, c)
+        if raw.is_empty() {
+            out.push_str("/>")
+        } else if raw.starts_with("=") {
+            let formula = escaped(foreign_formula(raw[1..raw.len()]))
+            match k.value(b, tab, r, c) {
+                .Num(x) => out.push_str("><f>$formula</f><v>$x</v></c>")
+                .Text(t) => out.push_str(" t=\"str\"><f>$formula</f><v>${escaped(t)}</v></c>")
+                _ => out.push_str("><f>$formula</f></c>")
+            }
+        } else {
+            match literal(raw) {
+                .Num(x) => out.push_str("><v>$x</v></c>")
+                other => out.push_str(" t=\"inlineStr\"><is><t xml:space=\"preserve\">${escaped(other.show())}</t></is></c>")
+            }
+        }
+    }
+    if row != ROWS { out.push_str("</row>") }
+    out.push_str("</sheetData></worksheet>")
+    text_of(out.view_of()) ?? ""
+}
+
+pub fn write_xlsx(b: Book, ext: str) -> Option<Vec<u8>> {
+    let a = zip.Archive.new()
+    let k = Calc.new()
+    let used: Vec<u32> = []
+    let index: Map<u32, u64> = Map.new()
+    let sheets = ""
+    let rels = ""
+    let types = ""
+    let ok = true
+    for i in tab_indices(b) {
+        let n = i + 1
+        let body = if i == b.at {
+            sheet_part(b, i, b.sheet, b.widths, mut k, mut used, mut index)
+        } else {
+            let at = if i < b.at { i } else { i - 1 }
+            sheet_part(b, i, b.rest[at].sheet, b.rest[at].widths, mut k, mut used, mut index)
+        }
+        ok = add_part(mut a, "xl/worksheets/sheet$n.xml", body) && ok
+        sheets.push("<sheet name=\"${escaped(b.name_of(i))}\" sheetId=\"$n\" r:id=\"rId$n\"/>")
+        rels.push("<Relationship Id=\"rId$n\" Type=\"$REL_NS/worksheet\" Target=\"worksheets/sheet$n.xml\"/>")
+        types.push("<Override PartName=\"/xl/worksheets/sheet$n.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+    }
+    rels.push("<Relationship Id=\"rId${b.count() + 1}\" Type=\"$REL_NS/styles\" Target=\"styles.xml\"/>")
+    ok = add_part(mut a, "[Content_Types].xml", "$HEAD<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"${workbook_type(ext)}\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>$types</Types>") && ok
+    ok = add_part(mut a, "_rels/.rels", "$HEAD<Relationships xmlns=\"$PKG_NS\"><Relationship Id=\"rId1\" Type=\"$REL_NS/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>") && ok
+    ok = add_part(mut a, "xl/workbook.xml", "$HEAD<workbook xmlns=\"$MAIN_NS\" xmlns:r=\"$REL_NS\"><sheets>$sheets</sheets></workbook>") && ok
+    ok = add_part(mut a, "xl/_rels/workbook.xml.rels", "$HEAD<Relationships xmlns=\"$PKG_NS\">$rels</Relationships>") && ok
+    ok = add_part(mut a, "xl/styles.xml", styles_part(used)) && ok
+    if !ok { return .None }
+    .Some(a.to_bytes())
+}

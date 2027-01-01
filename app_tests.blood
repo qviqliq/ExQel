@@ -217,7 +217,7 @@ test "sheets, far columns and references between sheets" {
     assert back.count() == 2 && back.name_of(1) == "Лист2"
 }
 
-test "a workbook keeps styles and widths, csv keeps formulas" {
+test "a workbook keeps styles and widths, csv keeps shown values" {
     let b = Book.new()
     b.sheet.set(0, 0, "a,\"b\"")
     b.sheet.set(3, 2, "=1+1")
@@ -229,7 +229,7 @@ test "a workbook keeps styles and widths, csv keeps formulas" {
     assert back.widths[1] == 200
     let table = encode(b, "x.CSV") ?? []
     let plain = decode(table.view_of(), "x.CSV") ?? Book.new()
-    assert plain.sheet.raw(3, 2) == "=1+1" && plain.sheet.style(3, 2) == 0
+    assert plain.sheet.raw(3, 2) == "2" && plain.sheet.style(3, 2) == 0
 }
 
 test "unsaved work survives a restart and saving clears the copy" {
@@ -264,4 +264,27 @@ test "keys reach the window and a click selects a cell" {
         w.input_with(mut s, ui.Input.Key { key }, draw, deliver)
     }
     assert shown(s, 0, 0) == "hi"
+}
+
+test "an xlsx file gives back sheets, formulas, styles and text that looks like a number" {
+    let b = Book.new()
+    b.name = "Первый"
+    b.sheet.set(0, 0, "'007")
+    b.sheet.set(1, 0, "12,5")
+    b.sheet.set(2, 0, "=СУММ(A2;1)")
+    b.sheet.set_style(1, 0, with_field(with_field(BOLD, FORMAT, F_MONEY), DECIMALS, 2) | with_field(0, FILL, 2))
+    b.widths[0] = 210
+    let tabs = b.take_tabs()
+    let second = Tab.new("Второй")
+    second.sheet.set(0, 27, "=Первый!A2*2")
+    tabs.push(move second)
+    b.set_tabs(move tabs, 0)
+    let data = encode(b, "x.xlsx") ?? []
+    let back = decode(data.view_of(), "x.xlsx") ?? Book.new()
+    assert back.count() == 2 && back.name == "Первый" && back.name_of(1) == "Второй"
+    assert back.sheet.raw(0, 0) == "'007" && back.sheet.raw(2, 0) == "=SUM(A2,1)"
+    assert back.sheet.style(1, 0) == b.sheet.style(1, 0) && back.widths[0] == 210
+    back.switch(1)
+    let k = Calc.new()
+    assert back.sheet.raw(0, 27) == "=Первый!A2*2" && k.value(back, 1, 0, 27).show() == "25"
 }

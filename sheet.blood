@@ -118,6 +118,7 @@ pub fn Value.show(v: Value) -> str {
 pub fn literal(raw: str) -> Value {
     if raw.is_empty() { return .Empty }
     let first = raw.byte(0)
+    if first == '\'' { return .Text(raw[1..raw.len()].clone()) }
     if (first >= '0' && first <= '9') || first == '-' || first == '+' || first == '.' {
         let dotted = raw.replace(",", ".")
         let parsed = (try std.num.parse_f64(dotted)).ok()
@@ -131,6 +132,8 @@ pub struct Calc {
     memo: Map<u64, Value>
     busy: Set<u64>
     depth: u64
+    /// Formulas answered with the value the file came with.
+    pub borrowed: u64 = 0
 }
 
 pub fn Calc.new() -> Calc { Calc { memo: Map.new(), busy: Set.new(), depth: 0 } }
@@ -159,6 +162,7 @@ fn Calc.cell(mut k: Calc, b: Book, s: Sheet, tab: u64, r: u64, c: u64) -> Value 
     // A function ExQel does not have: keep showing what the file said.
     if out is .Err(fault) && (fault == .Name || fault == .Syntax) && s.cached.get_cloned(id) is .Some(told) {
         out = literal(told)
+        k.borrowed += 1
     }
     k.memo.insert(key, out.clone())
     move out

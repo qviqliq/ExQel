@@ -1,0 +1,264 @@
+namespace exqel
+
+// What the file formats share: XML reading, cell values taken from files, formula spelling, dates.
+
+/// One piece of an XML document. A self-closing tag gives `Open` and then `Close`.
+pub enum Ev {
+    Open { name: str, attrs: Vec<(str, str)> }
+    Close { name: str }
+    Text(str)
+}
+
+/// The document as a list of events; names lose their namespace prefix.
+pub fn xml_events(data: [u8]) -> Option<Vec<Ev>> {
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    let out: Vec<Ev> = []
+    loop {
+        let step = match try s.next() {
+            .Ok(step) => step
+            .Err(_) => return .None
+        }
+        let .Token { token } = step else { break }
+        if token.kind is .Text {
+            out.push(.Text(xml.decode(token.content(s.buffer()))))
+        } else if token.kind is .Cdata {
+            out.push(.Text(text_of(token.content(s.buffer())) ?? ""))
+        } else if token.kind is .StartTag || token.kind is .EmptyTag {
+            let name = text_of(token.local(s.buffer())) ?? ""
+            let attrs: Vec<(str, str)> = []
+            let it = token.attrs(s.buffer())
+            while it.next(s.buffer()) is .Some(a) {
+                attrs.push((text_of(a.local(s.buffer())) ?? "", a.value(s.buffer())))
+            }
+            let empty = token.kind is .EmptyTag
+            out.push(.Open { name: name.clone(), attrs: move attrs })
+            if empty { out.push(.Close { name: move name }) }
+        } else if token.kind is .EndTag {
+            out.push(.Close { name: text_of(token.local(s.buffer())) ?? "" })
+        }
+    }
+    .Some(move out)
+}
+
+pub fn attr_of(attrs: Vec<(str, str)>, name: str) -> Option<str> {
+    for a in attrs {
+        if a.0 == name { return .Some(a.1.clone()) }
+    }
+    .None
+}
+
+pub fn num_of(attrs: Vec<(str, str)>, name: str) -> Option<u64> {
+    let text = attr_of(attrs, name)?
+    (try std.num.parse_u64(text)).ok()
+}
+
+pub fn float_of(text: str) -> Option<f64> {
+    (try std.num.parse_f64(text)).ok()
+}
+
+/// Text for XML content or attributes.
+pub fn escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_attr(mut out, text)
+    text_of(out.view_of()) ?? ""
+}
+
+/// A text value as the cell holds it: guarded with `'` where typing it would mean something else.
+pub fn as_text_cell(text: str) -> str {
+    if text.starts_with("=") || text.starts_with("'") { return "'$text" }
+    match literal(text) {
+        .Num(_) => "'$text"
+        _ => text.clone()
+    }
+}
+
+pub fn cell_place(name: str) -> Option<(u64, u64)> {
+    let p = Parser { src: name.clone(), at: 0 }
+    let at = read_ref(mut p)?
+    if p.at != name.len() { return .None }
+    .Some(at)
+}
+
+/// Rewrites a formula for other programs: English function names and `,` between arguments.
+pub fn foreign_formula(raw: str) -> str {
+    let out = ""
+    let word = ""
+    let quoting = false
+    for ch in raw.chars() {
+        let u: u32 = ch
+        let text = std.text.from_scalar(u)
+        if u == '"' { quoting = !quoting }
+        let letter = !quoting && (u >= 0x410 && u <= 0x451 || u >= 'a' && u <= 'z' || u >= 'A' && u <= 'Z')
+        if letter {
+            word.push(text)
+            continue
+        }
+        if !word.is_empty() {
+            out.push(if u == '(' { english(word) } else { word.clone() })
+            word = ""
+        }
+        if u == ';' && !quoting { out.push(",") } else { out.push(text) }
+    }
+    out.push(word)
+    move out
+}
+
+fn english(name: str) -> str {
+    let up = upper(name)
+    if up == "СУММ" { return "SUM" }
+    if up == "СРЗНАЧ" { return "AVERAGE" }
+    if up == "МИН" { return "MIN" }
+    if up == "МАКС" { return "MAX" }
+    if up == "СЧЕТ" { return "COUNT" }
+    if up == "ЕСЛИ" { return "IF" }
+    if up == "ОКРУГЛ" { return "ROUND" }
+    if up == "КОРЕНЬ" { return "SQRT" }
+    up
+}
+
+/// `(year, month, day)` of a day number counted from 1970-01-01.
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, d)
+}
+
+pub fn days_from_civil(year: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Spreadsheet day numbers start at 1899-12-30.
+pub const SERIAL_1970: i64 = 25569
+
+fn pad2(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn date_text(serial: f64) -> str {
+    if serial < 0.0 || serial > 2_958_465.0 { return format_num(serial) }
+    let (y, m, d) = civil_from_days(std.f64.floor(serial).to_i64() - SERIAL_1970)
+    "${pad2(d)}.${pad2(m)}.$y"
+}
+
+pub fn time_text(serial: f64) -> str {
+    if serial < 0.0 || serial > 2_958_465.0 { return format_num(serial) }
+    let minutes = std.f64.round((serial - std.f64.floor(serial)) * 1440.0).to_i64() % 1440
+    "${pad2(minutes / 60)}:${pad2(minutes % 60)}"
+}
+
+/// The number format a format string of another program means, as `(format, decimals)`.
+pub fn format_from_code(code: str) -> (u32, u32) {
+    let up = upper(code)
+    let places: u32 = 0
+    let seen_dot = false
+    let i: u64 = 0
+    while i < up.len() {
+        let b = up.byte(i)
+        if seen_dot && b == '0' && places < 9 { places += 1 } else { seen_dot = b == '.' }
+        i += 1
+    }
+    if up == "GENERAL" || up.is_empty() { return (F_GENERAL, 0) }
+    if up.contains("%") { return (F_PERCENT, places) }
+    if up.contains("E+") { return (F_SCIENCE, places) }
+    if up.contains("₽") || up.contains("€") || up.contains("$$") && !up.contains("[$$-") || up.contains("РУБ") { return (F_MONEY, places) }
+    if up.contains("Y") || up.contains("D") && !up.contains("RED") { return (F_DATE, 0) }
+    if up.contains("H") && up.contains(":") || up.contains("SS") { return (F_TIME, 0) }
+    if up.contains("#,##") || up.contains("# ##") { return (F_THOUSANDS, places) }
+    if up.contains("0") { return (F_NUMBER, places) }
+    (F_GENERAL, 0)
+}
+
+/// The format string of a style, or "" for the general format.
+pub fn code_of_style(style: u32) -> str {
+    let places = field(style, DECIMALS)
+    let zeros = if places == 0 { "" } else { ".${"000000000"[0..places.to_u64()]}" }
+    match field(style, FORMAT) {
+        1 => "0$zeros"
+        2 => "#,##0$zeros"
+        3 => "0$zeros%"
+        4 => "#,##0$zeros \"₽\""
+        5 => "0${zeros}E+00"
+        6 => "dd.mm.yyyy"
+        7 => "hh:mm"
+        _ => ""
+    }
+}
+
+/// The palette entry nearest to an `RRGGBB` colour from a file; 0 for "no colour".
+pub fn nearest_color(rgb: u32, ink: bool) -> u32 {
+    let r = ((rgb >> 16) & 255).to_i64()
+    let g = ((rgb >> 8) & 255).to_i64()
+    let bl = (rgb & 255).to_i64()
+    if ink && r + g + bl < 150 { return 0 }
+    if r + g + bl > 740 { return 0 }
+    let best: u32 = 0
+    let distance: i64 = 1_000_000
+    for i in 1..=6u32 {
+        let c = export_color(i, ink)
+        let dr = r - ((c >> 16) & 255).to_i64()
+        let dg = g - ((c >> 8) & 255).to_i64()
+        let db = bl - (c & 255).to_i64()
+        let d = dr * dr + dg * dg + db * db
+        if d < distance {
+            distance = d
+            best = i
+        }
+    }
+    best
+}
+
+/// The colour a palette entry is written as.
+pub fn export_color(i: u32, ink: bool) -> u32 {
+    if ink {
+        match i { 1 => 0xC00000, 2 => 0x8A6100, 3 => 0x11702F, 4 => 0x0B4FB3, 5 => 0x6B21A8, _ => 0x6B6B73 }
+    } else {
+        match i { 1 => 0xFFC9CE, 2 => 0xFFF0A8, 3 => 0xC9EFD2, 4 => 0xCFE3FF, 5 => 0xE6D4FA, _ => 0xDCDCE2 }
+    }
+}
+
+pub fn hex6(v: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..6u64 {
+        let nibble = ((v >> (4 * (5 - i)).to_u32()) & 15).to_u64()
+        out.push(digits[nibble..nibble + 1])
+    }
+    move out
+}
+
+pub fn parse_hex(text: str) -> Option<u32> {
+    if text.len() < 6 { return .None }
+    let v: u32 = 0
+    for i in text.len() - 6..text.len() {
+        let b = text.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u32() + 10
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u32() + 10
+        } else {
+            return .None
+        }
+        v = v * 16 + d
+    }
+    .Some(v)
+}
+
+/// Every sheet of the book with its number.
+pub fn tab_indices(b: Book) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.count() { out.push(i) }
+    move out
+}
