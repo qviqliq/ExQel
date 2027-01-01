@@ -16,7 +16,7 @@ pub fn write_dif(b: Book) -> Vec<u8> {
         out.push("-1,0\r\nBOT\r\n")
         for c in 0..cols {
             let cell = cell_out(b, mut k, b.at, r, c)
-            if cell.number is .Some(x) { out.push("0,$x\r\nV\r\n") } else { dif_string(mut out, cell.text) }
+            if cell.number is .Some(x) { out.push("0,${exact_text(x)}\r\nV\r\n") } else { dif_string(mut out, cell.text) }
         }
     }
     out.push("-1,0\r\nEOD\r\n")
@@ -73,7 +73,7 @@ pub fn write_slk(b: Book) -> Vec<u8> {
         let cell = cell_out(b, mut k, b.at, r, c)
         if cell.formula.is_empty() && cell.text.is_empty() { continue }
         out.push("C;Y${r + 1};X${c + 1}")
-        if cell.number is .Some(x) { out.push(";K$x") } else { out.push(";K\"${slk_text(cell.text)}\"") }
+        if cell.number is .Some(x) { out.push(";K${exact_text(x)}") } else { out.push(";K\"${slk_text(cell.text)}\"") }
         if !cell.formula.is_empty() { out.push(";E${slk_text(to_r1c1(foreign_formula(cell.formula), r, c))}") }
         out.push("\r\n")
     }

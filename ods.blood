@@ -407,9 +407,9 @@ pub fn write_ods(b: Book) -> Option<Vec<u8>> {
                     let dd = if d < 10 { "0$d" } else { "$d" }
                     attrs.push(" office:value-type=\"date\" office:date-value=\"$y-$mm-$dd\"")
                 } else if format == F_PERCENT {
-                    attrs.push(" office:value-type=\"percentage\" office:value=\"$x\"")
+                    attrs.push(" office:value-type=\"percentage\" office:value=\"${exact_text(x)}\"")
                 } else {
-                    attrs.push(" office:value-type=\"float\" office:value=\"$x\"")
+                    attrs.push(" office:value-type=\"float\" office:value=\"${exact_text(x)}\"")
                 }
             } else if !cell.text.is_empty() {
                 attrs.push(" office:value-type=\"string\"")

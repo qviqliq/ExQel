@@ -12,7 +12,7 @@ pub fn handle(mut s: State, msg: Msg, host: u64, settings_file: str) -> bool nee
         .SaveTo => save(mut s, s.query.clone())
         .OpenFrom => open(mut s, s.query.clone())
         .AskSaveAs => {
-            let asked: Option<Option<str>> = try ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some("table.exqel"), allowed_extensions: ["exqel", "csv"] })
+            let asked: Option<Option<str>> = try ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some("table.exqel"), allowed_extensions: ["exqel", "xlsx", "xlsm", "xltx", "xltm", "xlam", "csv", "txt", "prn", "ods", "xml", "html", "htm", "mht", "mhtml", "dif", "slk", "dbf", "pdf", "xps"] })
             match move asked {
                 .Some(chosen) => {
                     if move chosen is .Some(path) { save(mut s, move path) }
@@ -25,7 +25,7 @@ pub fn handle(mut s: State, msg: Msg, host: u64, settings_file: str) -> bool nee
             }
         }
         .AskOpen => {
-            let asked: Option<Option<Vec<str>>> = try ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["exqel", "csv"] })
+            let asked: Option<Option<Vec<str>>> = try ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["exqel", "xlsx", "xlsm", "xlsb", "xls", "xlw", "xltx", "xltm", "xlt", "xlam", "xla", "xlr", "csv", "txt", "prn", "ods", "xml", "html", "htm", "mht", "mhtml", "dif", "slk", "dbf"] })
             match move asked {
                 .Some(chosen) => {
                     if move chosen is .Some(paths) && !paths.is_empty() { open(mut s, paths[0].clone()) }

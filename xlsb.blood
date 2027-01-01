@@ -1,0 +1,245 @@
+namespace exqel
+
+// .xlsb: the parts of an Office Open XML package written as binary records.
+
+/// One record: its type, where its body starts and how long it is.
+struct Bin { kind: u64, at: u64, len: u64 }
+
+fn bin_records(data: [u8]) -> Vec<Bin> {
+    let out: Vec<Bin> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let kind = u8_of(data, at)
+        at += 1
+        if kind & 0x80 != 0 {
+            kind = (kind & 0x7F) | (u8_of(data, at) << 7)
+            at += 1
+        }
+        let len: u64 = 0
+        for i in 0..4u64 {
+            let b = u8_of(data, at)
+            at += 1
+            len |= (b & 0x7F) << (7 * i).to_u32()
+            if b & 0x80 == 0 { break }
+        }
+        if at + len > data.len() { break }
+        out.push(Bin { kind, at, len })
+        at += len
+    }
+    move out
+}
+
+/// A 32-bit length and that many UTF-16 units; returns the text and the bytes used.
+fn wide_string(data: [u8], at: u64) -> (str, u64) {
+    let chars = u32_of(data, at)
+    if chars == 0xFFFFFFFF { return ("", 4) }
+    (utf16_of(data, at + 4, std.num.min(chars, data.len())), 4 + 2 * chars)
+}
+
+fn bin_part(a: zip.Archive, path: str) -> Option<Vec<u8>> {
+    match try a.bytes(path, zip.Options.default()) {
+        .Ok(data) => .Some(move data)
+        .Err(_) => .None
+    }
+}
+
+fn bin_strings(data: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for rec in bin_records(data) {
+        if rec.kind == 19 {
+            let (text, _) = wide_string(data, rec.at + 1)
+            out.push(move text)
+        }
+    }
+    move out
+}
+
+fn bin_styles(data: [u8]) -> Vec<u32> {
+    let codes: Map<u64, str> = Map.new()
+    let fonts: Vec<u32> = []
+    let fills: Vec<u32> = []
+    let out: Vec<u32> = []
+    let in_cells = false
+    for rec in bin_records(data) {
+        let at = rec.at
+        if rec.kind == 44 {
+            let (code, _) = wide_string(data, at + 2)
+            codes.insert(u16_of(data, at), move code)
+        } else if rec.kind == 43 {
+            let flags = u16_of(data, at + 2)
+            let style: u32 = 0
+            if u16_of(data, at + 4) >= 600 { style |= BOLD }
+            if u8_of(data, at + 8) != 0 { style |= UNDERLINE }
+            if flags & 8 != 0 { style |= STRIKE }
+            // A colour given as RGB: its type byte, then R, G and B.
+            if u8_of(data, at + 12) >> 1 == 2 {
+                let rgb = (u8_of(data, at + 16) << 16) | (u8_of(data, at + 17) << 8) | u8_of(data, at + 18)
+                style = with_field(style, INK, nearest_color(rgb.to_u32(), true))
+            }
+            fonts.push(style)
+        } else if rec.kind == 45 {
+            let style: u32 = 0
+            if u32_of(data, at) != 0 && u8_of(data, at + 4) >> 1 == 2 {
+                let rgb = (u8_of(data, at + 8) << 16) | (u8_of(data, at + 9) << 8) | u8_of(data, at + 10)
+                style = with_field(0, FILL, nearest_color(rgb.to_u32(), false))
+            }
+            fills.push(style)
+        } else if rec.kind == 617 {
+            in_cells = true
+        } else if rec.kind == 618 {
+            in_cells = false
+        } else if rec.kind == 47 && in_cells {
+            let format_id = u16_of(data, at + 2)
+            let (format, places) = match codes.get_cloned(format_id) {
+                .Some(code) => format_from_code(code)
+                .None => builtin_format(format_id)
+            }
+            let font = u16_of(data, at + 4)
+            let fill = u16_of(data, at + 6)
+            let style = with_field(with_field(0, FORMAT, format), DECIMALS, places)
+            if font < fonts.len() { style |= fonts[font] }
+            if fill < fills.len() { style |= fills[fill] }
+            let side = u8_of(data, at + 12) & 7
+            if side >= 1 && side <= 3 { style = with_field(style, ALIGN, side.to_u32()) }
+            out.push(style)
+        }
+    }
+    move out
+}
+
+fn read_bin_sheet(data: [u8], strings: Vec<str>, styles: Vec<u32>, refs: Vec<str>, mut tab: Tab) {
+    let recs = bin_records(data)
+    let r: u64 = 0
+    // Shared formulas: `(first row, last row, first column, last column, record)`.
+    let shared: Vec<(u64, u64, u64, u64, u64)> = []
+    for i in 0..recs.len() {
+        if recs[i].kind == 427 {
+            let at = recs[i].at
+            shared.push((u32_of(data, at), u32_of(data, at + 4), u32_of(data, at + 8), u32_of(data, at + 12), i))
+        }
+    }
+    for rec in recs {
+        let at = rec.at
+        if rec.kind == 0 {
+            r = u32_of(data, at)
+            continue
+        }
+        if rec.kind == 60 {
+            let first = u32_of(data, at)
+            let last = u32_of(data, at + 4)
+            let points = std.num.clamp((u32_of(data, at + 8) * 7 / 256).to_i64(), 24, 4000).to_u32()
+            if last < first + 200 {
+                for col in first..=last {
+                    if col < COLS { tab.widths[col] = points }
+                }
+            }
+            continue
+        }
+        if rec.kind < 1 || rec.kind > 11 { continue }
+        let c = u32_of(data, at)
+        if r >= ROWS || c >= COLS { continue }
+        let xf = u32_of(data, at + 4) & 0xFFFFFF
+        let value = ""
+        let is_text = false
+        let formula_at: u64 = 0
+        if rec.kind == 2 {
+            value = exact_text(rk_of(data, at + 8))
+        } else if rec.kind == 3 || rec.kind == 11 {
+            value = error_name(u8_of(data, at + 8))
+            formula_at = if rec.kind == 11 { at + 11 } else { 0 }
+        } else if rec.kind == 4 || rec.kind == 10 {
+            value = if u8_of(data, at + 8) != 0 { "TRUE" } else { "FALSE" }
+            formula_at = if rec.kind == 10 { at + 11 } else { 0 }
+        } else if rec.kind == 5 || rec.kind == 9 {
+            value = exact_text(f64_of(data, at + 8))
+            formula_at = if rec.kind == 9 { at + 18 } else { 0 }
+        } else if rec.kind == 6 || rec.kind == 8 {
+            let (text, used) = wide_string(data, at + 8)
+            value = move text
+            is_text = true
+            formula_at = if rec.kind == 8 { at + 8 + used + 2 } else { 0 }
+        } else if rec.kind == 7 {
+            let n = u32_of(data, at + 8)
+            if n < strings.len() { value = strings[n].clone() }
+            is_text = true
+        }
+        let formula = ""
+        if formula_at > 0 {
+            let length = u32_of(data, formula_at)
+            let from = formula_at + 4
+            let until = from + length
+            if length > 0 && until <= at + rec.len {
+                // `ptgExp`: look the cell up among the shared formulas.
+                if u8_of(data, from) == 1 {
+                    for s in shared {
+                        if r >= s.0 && r <= s.1 && c >= s.2 && c <= s.3 {
+                            let body = recs[s.4].at + 16
+                            from = body + 4
+                            until = std.num.min(from + u32_of(data, body), data.len())
+                        }
+                    }
+                }
+                let sheets: Vec<str> = []
+                for name in refs { sheets.push(name.clone()) }
+                if until >= from && formula_text(data[from..until], Site { r, c, wide: true, sheets }) is .Some(found) { formula = move found }
+            }
+        }
+        put_read(mut tab, r, c, move formula, value, is_text)
+        if xf < styles.len() && styles[xf] != 0 { tab.sheet.set_style(r, c, styles[xf]) }
+    }
+}
+
+pub fn read_xlsb(data: [u8]) -> Option<Book> {
+    let archive = match try zip.Archive.from_bytes(data) {
+        .Ok(a) => a
+        .Err(_) => return .None
+    }
+    let targets: Map<str, str> = Map.new()
+    let rels = bin_part(archive, "xl/_rels/workbook.bin.rels")?
+    for ev in xml_events(rels.view_of())? {
+        if ev is .Open { name, attrs } && name == "Relationship" {
+            targets.insert(attr_of(attrs, "Id") ?? "", attr_of(attrs, "Target") ?? "")
+        }
+    }
+    let strings = match bin_part(archive, "xl/sharedStrings.bin") {
+        .Some(part) => bin_strings(part.view_of())
+        .None => []
+    }
+    let styles = match bin_part(archive, "xl/styles.bin") {
+        .Some(part) => bin_styles(part.view_of())
+        .None => []
+    }
+    let workbook = bin_part(archive, "xl/workbook.bin")?
+    let book = workbook.view_of()
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    let refs: Vec<str> = []
+    let externs: Vec<u64> = []
+    for rec in bin_records(book) {
+        if rec.kind == 156 {
+            let (rel, used) = wide_string(book, rec.at + 8)
+            let (name, _) = wide_string(book, rec.at + 8 + used)
+            names.push(move name)
+            paths.push(targets.get_cloned(rel) ?? "")
+        }
+        if rec.kind == 362 {
+            let count = std.num.min(u32_of(book, rec.at), rec.len / 12)
+            for i in 0..count { externs.push(u32_of(book, rec.at + 4 + 12 * i + 4)) }
+        }
+    }
+    for tab in externs {
+        refs.push(if tab < names.len() { names[tab].clone() } else { "" })
+    }
+    let tabs: Vec<Tab> = []
+    for i in 0..names.len() {
+        if !paths[i].contains("worksheets/") { continue }
+        let path = paths[i].clone()
+        let full = if path.starts_with("/") { path[1..path.len()].clone() } else { "xl/$path" }
+        let part = bin_part(archive, full)?
+        let tab = Tab.new(names[i].clone())
+        read_bin_sheet(part.view_of(), strings, styles, refs, mut tab)
+        tabs.push(move tab)
+    }
+    if tabs.is_empty() { return .None }
+    .Some(Book.from_tabs(move tabs))
+}

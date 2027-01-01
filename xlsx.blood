@@ -44,7 +44,7 @@ fn color_attr(attrs: Vec<(str, str)>, ink: bool) -> u32 {
     0
 }
 
-fn builtin_format(id: u64) -> (u32, u32) {
+pub fn builtin_format(id: u64) -> (u32, u32) {
     match id {
         1 => (F_NUMBER, 0)
         2 => (F_NUMBER, 2)
@@ -350,13 +350,13 @@ fn sheet_part(b: Book, tab: u64, sheet: Sheet, widths: Vec<u32>, mut k: Calc, mu
         } else if raw.starts_with("=") {
             let formula = escaped(foreign_formula(raw[1..raw.len()]))
             match k.value(b, tab, r, c) {
-                .Num(x) => out.push_str("><f>$formula</f><v>$x</v></c>")
+                .Num(x) => out.push_str("><f>$formula</f><v>${exact_text(x)}</v></c>")
                 .Text(t) => out.push_str(" t=\"str\"><f>$formula</f><v>${escaped(t)}</v></c>")
                 _ => out.push_str("><f>$formula</f></c>")
             }
         } else {
             match literal(raw) {
-                .Num(x) => out.push_str("><v>$x</v></c>")
+                .Num(x) => out.push_str("><v>${exact_text(x)}</v></c>")
                 other => out.push_str(" t=\"inlineStr\"><is><t xml:space=\"preserve\">${escaped(other.show())}</t></is></c>")
             }
         }

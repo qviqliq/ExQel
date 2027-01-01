@@ -57,6 +57,17 @@ pub fn decode(data: [u8], path: str) -> Option<Book> {
     }
     if ext == "TXT" { return .Some(book_of_rows(parse_tsv(decode_text(data)))) }
     if ext == "PRN" { return .Some(read_prn(decode_text(data))) }
+    if ext == "XLSB" { return read_xlsb(data) }
+    if ext == "XLS" || ext == "XLT" || ext == "XLA" || ext == "XLW" || ext == "XLR" {
+        if data.len() > 4 && data[0] == 0xD0 && data[1] == 0xCF { return read_biff(data) }
+        // Many files named `.xls` are really web pages or XML.
+        if data.len() > 2 && data[0] == 'P' && data[1] == 'K' { return read_xlsx(data) }
+        return match read_xml2003(data) {
+            .Some(book) => .Some(move book)
+            // Only text that starts like markup is a web page.
+            .None => if looks_like_markup(data) { read_html(data) } else { .None }
+        }
+    }
     if ext == "ODS" { return read_ods(data) }
     if ext == "XML" { return read_xml2003(data) }
     if ext == "HTM" || ext == "HTML" { return read_html(data) }
@@ -163,4 +174,14 @@ pub fn parse_tsv(text: str) -> Vec<Vec<str>> {
         rows.push(move row)
     }
     move rows
+}
+
+fn looks_like_markup(data: [u8]) -> bool {
+    for i in 0..std.num.min(data.len(), 64) {
+        let b = data[i]
+        if b == '<' { return true }
+        // A byte order mark or leading blanks.
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' && b != 0xEF && b != 0xBB && b != 0xBF { return false }
+    }
+    false
 }

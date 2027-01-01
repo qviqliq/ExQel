@@ -36,7 +36,7 @@ pub fn write_html(b: Book) -> str {
                 let attrs = ""
                 let css = style_css(cell.style)
                 if cell.number is .Some(x) {
-                    attrs.push(" x:num=\"$x\"")
+                    attrs.push(" x:num=\"${exact_text(x)}\"")
                     if field(cell.style, ALIGN) == 0 { css.push("text-align:right;") }
                 }
                 if !css.is_empty() { attrs.push(" style=\"$css\"") }
@@ -318,7 +318,7 @@ pub fn write_xml2003(b: Book) -> str {
             }
             if !cell.formula.is_empty() { attrs.push(" ss:Formula=\"=${escaped(to_r1c1(foreign_formula(cell.formula), r, c))}\"") }
             let data = if cell.number is .Some(x) {
-                "<Data ss:Type=\"Number\">$x</Data>"
+                "<Data ss:Type=\"Number\">${exact_text(x)}</Data>"
             } else if cell.text.is_empty() {
                 ""
             } else {
@@ -434,7 +434,9 @@ pub fn read_xml2003(data: [u8]) -> Option<Book> {
                         held = "${days_from_civil(y.to_i64(), m.to_i64(), d.to_i64()) + SERIAL_1970}"
                     }
                     put_read(mut tab, r, c, move text, held, kind == "String")
-                    if styles.get_cloned(cell_style) is .Some(made) { tab.sheet.set_style(r, c, made) }
+                    let made = styles.get_cloned(cell_style) ?? 0
+                    if kind == "DateTime" && field(made, FORMAT) == F_GENERAL { made = with_field(made, FORMAT, F_DATE) }
+                    if made != 0 { tab.sheet.set_style(r, c, made) }
                     c += 1 + std.num.min(across, 16_000)
                 }
                 if name == "Row" { r += 1 }

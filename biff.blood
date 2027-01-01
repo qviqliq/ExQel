@@ -1,0 +1,431 @@
+namespace exqel
+
+// .xls .xlt .xla .xlw .xlr: BIFF records inside an OLE compound file.
+
+const END_OF_CHAIN: u64 = 0xFFFFFFFA
+
+fn push_all(mut out: Vec<u8>, data: [u8]) {
+    for i in 0..data.len() { out.push(data[i]) }
+}
+
+/// The bytes of a chain of sectors.
+fn chain(data: [u8], fat: Vec<u64>, first: u64, sector: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = first
+    let steps: u64 = 0
+    while at < END_OF_CHAIN && steps <= fat.len() {
+        let from = (at + 1) * sector
+        if from >= data.len() { break }
+        push_all(mut out, data[from..std.num.min(from + sector, data.len())])
+        at = if at < fat.len() { fat[at] } else { END_OF_CHAIN }
+        steps += 1
+    }
+    move out
+}
+
+/// The workbook stream of a compound file.
+pub fn ole_workbook(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 512 || u32_of(data, 0) != 0xE011CFD0 { return .None }
+    let shift = u16_of(data, 30)
+    if shift != 9 && shift != 12 { return .None }
+    let sector: u64 = if shift == 9 { 512 } else { 4096 }
+    let difat: Vec<u64> = []
+    for i in 0..109u64 { difat.push(u32_of(data, 76 + 4 * i)) }
+    let next = u32_of(data, 68)
+    let guard: u64 = 0
+    while next < END_OF_CHAIN && guard < 10_000 {
+        let from = (next + 1) * sector
+        if from + sector > data.len() { break }
+        for i in 0..sector / 4 - 1 { difat.push(u32_of(data, from + 4 * i)) }
+        next = u32_of(data, from + sector - 4)
+        guard += 1
+    }
+    let fat: Vec<u64> = []
+    for entry in difat {
+        if entry >= END_OF_CHAIN { continue }
+        let from = (entry + 1) * sector
+        if from + sector > data.len() { continue }
+        for i in 0..sector / 4 { fat.push(u32_of(data, from + 4 * i)) }
+    }
+    let directory = chain(data, fat, u32_of(data, 48), sector)
+    let dir = directory.view_of()
+    let root_start: u64 = END_OF_CHAIN
+    let start: u64 = END_OF_CHAIN
+    let size: u64 = 0
+    let at: u64 = 0
+    while at + 128 <= dir.len() {
+        let kind = u8_of(dir, at + 66)
+        let length = u16_of(dir, at + 64)
+        let name = if length >= 2 && length <= 64 { utf16_of(dir, at, length / 2 - 1) } else { "" }
+        if kind == 5 { root_start = u32_of(dir, at + 116) }
+        if kind == 2 && (name == "Workbook" || name == "Book" && size == 0) {
+            start = u32_of(dir, at + 116)
+            size = u32_of(dir, at + 120)
+        }
+        at += 128
+    }
+    if size == 0 || size > data.len() { return .None }
+    if size >= u32_of(data, 56) {
+        let out = chain(data, fat, start, sector)
+        return .Some(out[0..std.num.min(size, out.len())].to_vec())
+    }
+    // Small streams live in 64-byte pieces inside the root entry's stream.
+    let minifat_bytes = chain(data, fat, u32_of(data, 60), sector)
+    let minifat: Vec<u64> = []
+    for i in 0..minifat_bytes.len() / 4 { minifat.push(u32_of(minifat_bytes.view_of(), 4 * i)) }
+    let mini = chain(data, fat, root_start, sector)
+    let out: Vec<u8> = []
+    let piece = start
+    let steps: u64 = 0
+    while piece < END_OF_CHAIN && steps <= minifat.len() && out.len() < size {
+        let from = piece * 64
+        if from >= mini.len() { break }
+        push_all(mut out, mini[from..std.num.min(from + 64, mini.len())])
+        piece = if piece < minifat.len() { minifat[piece] } else { END_OF_CHAIN }
+        steps += 1
+    }
+    .Some(out[0..std.num.min(size, out.len())].to_vec())
+}
+
+/// One record: its type, where its body starts and how long it is.
+struct Rec { kind: u64, at: u64, len: u64 }
+
+fn records(data: [u8]) -> Vec<Rec> {
+    let out: Vec<Rec> = []
+    let at: u64 = 0
+    while at + 4 <= data.len() {
+        let len = u16_of(data, at + 2)
+        if at + 4 + len > data.len() { break }
+        out.push(Rec { kind: u16_of(data, at), at: at + 4, len })
+        at += 4 + len
+    }
+    move out
+}
+
+/// The shared string table, which may run over several `CONTINUE` records. A string cut by the
+/// end of a record goes on after a fresh flags byte.
+fn shared_table(data: [u8], recs: Vec<Rec>, first: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = first
+    let at = recs[first].at + 8
+    let end = recs[first].at + recs[first].len
+    let total = u32_of(data, recs[first].at + 4)
+    while out.len() < total {
+        if at >= end {
+            if part + 1 >= recs.len() || recs[part + 1].kind != 0x3C { break }
+            part += 1
+            at = recs[part].at
+            end = at + recs[part].len
+        }
+        let chars = u16_of(data, at)
+        let flags = u8_of(data, at + 2)
+        at += 3
+        let runs: u64 = 0
+        let extra: u64 = 0
+        if flags & 8 != 0 {
+            runs = u16_of(data, at)
+            at += 2
+        }
+        if flags & 4 != 0 {
+            extra = u32_of(data, at)
+            at += 4
+        }
+        let two = flags & 1 != 0
+        let text = ""
+        let left = chars
+        while left > 0 {
+            if at >= end {
+                if part + 1 >= recs.len() || recs[part + 1].kind != 0x3C { break }
+                part += 1
+                at = recs[part].at
+                end = at + recs[part].len
+                two = u8_of(data, at) & 1 != 0
+                at += 1
+            }
+            // An empty `CONTINUE` holds nothing: go on to the next one.
+            if at >= end { continue }
+            let size: u64 = if two { 2 } else { 1 }
+            let fit = std.num.min(left, (end - at) / size)
+            if fit == 0 { break }
+            if two {
+                text.push(utf16_of(data, at, fit))
+            } else {
+                // Compressed UTF-16: each byte is the low half of a code unit.
+                for i in 0..fit { text.push(std.text.from_scalar(u8_of(data, at + i).to_u32())) }
+            }
+            at += fit * size
+            left -= fit
+        }
+        out.push(move text)
+        // Formatting runs and phonetic data follow, possibly into the next record.
+        let skip = runs * 4 + extra
+        while skip > 0 {
+            if at >= end {
+                if part + 1 >= recs.len() || recs[part + 1].kind != 0x3C { break }
+                part += 1
+                at = recs[part].at
+                end = at + recs[part].len
+            }
+            let step = std.num.min(skip, end - at)
+            at += step
+            skip -= step
+        }
+    }
+    move out
+}
+
+/// A string of `chars` characters; BIFF8 puts a flags byte before it, older files do not.
+fn biff_string(data: [u8], at: u64, chars: u64, eight: bool, latin: bool = false) -> str {
+    if eight {
+        let flags = u8_of(data, at)
+        if flags & 1 != 0 { return utf16_of(data, at + 1, chars) }
+        let out = ""
+        for i in 0..chars { out.push(std.text.from_scalar(u8_of(data, at + 1 + i).to_u32())) }
+        return move out
+    }
+    if at + chars > data.len() { return "" }
+    if !latin { return from_cp1251(data[at..at + chars]) }
+    let out = ""
+    for i in at..at + chars { out.push(std.text.from_scalar(data[i].to_u32())) }
+    move out
+}
+
+/// The colour an index of the standard palette stands for.
+fn palette_color(index: u64, custom: Vec<u32>) -> Option<u32> {
+    if index >= 8 && index - 8 < custom.len() { return .Some(custom[index - 8]) }
+    let base: [u32; 56] = [
+        0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, 0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080,
+        0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF, 0x000080, 0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF,
+        0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99, 0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696,
+        0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333,
+    ]
+    if index >= 8 && index < 64 { .Some(base[index - 8]) } else { .None }
+}
+
+/// What the workbook globals say.
+struct Globals {
+    names: Vec<str>
+    starts: Vec<u64>
+    strings: Vec<str>
+    styles: Vec<u32>
+    refs: Vec<str>
+    /// The file was written in a Western code page, not a Cyrillic one.
+    latin: bool = false
+}
+
+fn globals(data: [u8], recs: Vec<Rec>, eight: bool) -> Globals {
+    let g = Globals { names: [], starts: [], strings: [], styles: [], refs: [] }
+    let fonts: Vec<(u64, u64, u64)> = []
+    let codes: Map<u64, str> = Map.new()
+    let xfs: Vec<(u64, u64, u64, u64, u64)> = []
+    let custom: Vec<u32> = []
+    let externs: Vec<u64> = []
+    let index: u64 = 0
+    while index < recs.len() {
+        let kind = recs[index].kind
+        let at = recs[index].at
+        let len = recs[index].len
+        if kind == 0x0A { break }
+        if kind == 0x42 { g.latin = u16_of(data, at) == 1252 || u16_of(data, at) == 0x8000 }
+        if kind == 0x85 && u8_of(data, at + 5) == 0 {
+            g.starts.push(u32_of(data, at))
+            g.names.push(biff_string(data, at + 7, u8_of(data, at + 6), eight, g.latin))
+        } else if kind == 0xFC {
+            g.strings = shared_table(data, recs, index)
+        } else if kind == 0x31 {
+            // `(flags and underline, colour, weight)`
+            fonts.push((u16_of(data, at + 2) | (u8_of(data, at + 10) << 16), u16_of(data, at + 4), u16_of(data, at + 6)))
+        } else if kind == 0x41E {
+            let chars = if eight { u16_of(data, at + 2) } else { u8_of(data, at + 2) }
+            codes.insert(u16_of(data, at), biff_string(data, at + (if eight { 4 } else { 3 }), chars, eight, g.latin))
+        } else if kind == 0xE0 {
+            let pattern = if eight { u32_of(data, at + 14) >> 26 } else { u16_of(data, at + 10) & 0x3F }
+            let color = if eight { u16_of(data, at + 18) & 0x7F } else { u16_of(data, at + 8) & 0x7F }
+            xfs.push((u16_of(data, at), u16_of(data, at + 2), u8_of(data, at + 6) & 7, pattern, color))
+        } else if kind == 0x92 {
+            for i in 0..u16_of(data, at) {
+                let v = u32_of(data, at + 2 + 4 * i).to_u32()
+                custom.push(((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF))
+            }
+        } else if kind == 0x17 && eight {
+            let count = std.num.min(u16_of(data, at), if len >= 2 { (len - 2) / 6 } else { 0 })
+            for i in 0..count { externs.push(u16_of(data, at + 2 + 6 * i + 2)) }
+        }
+        index += 1
+    }
+    for xf in xfs {
+        // Font number 4 is skipped by the format.
+        let font_at = if xf.0 >= 4 { xf.0 - 1 } else { xf.0 }
+        let style: u32 = 0
+        if font_at < fonts.len() {
+            let font = fonts[font_at]
+            if font.2 >= 600 { style |= BOLD }
+            if (font.0 >> 16) != 0 { style |= UNDERLINE }
+            if font.0 & 8 != 0 { style |= STRIKE }
+            if palette_color(font.1, custom) is .Some(rgb) { style = with_field(style, INK, nearest_color(rgb, true)) }
+        }
+        let (format, places) = match codes.get_cloned(xf.1) {
+            .Some(code) => format_from_code(code)
+            .None => builtin_format(xf.1)
+        }
+        style = with_field(with_field(style, FORMAT, format), DECIMALS, places)
+        style = with_field(style, ALIGN, if xf.2 >= 1 && xf.2 <= 3 { xf.2.to_u32() } else { 0 })
+        if xf.3 != 0 && palette_color(xf.4, custom) is .Some(rgb) { style = with_field(style, FILL, nearest_color(rgb, false)) }
+        g.styles.push(style)
+    }
+    for tab in externs {
+        g.refs.push(if tab < g.names.len() { g.names[tab].clone() } else { "" })
+    }
+    move g
+}
+
+fn put_styled(mut tab: Tab, r: u64, c: u64, g: Globals, xf: u64, move formula: str, value: str, is_text: bool) {
+    if r >= ROWS || c >= COLS { return }
+    put_read(mut tab, r, c, move formula, value, is_text)
+    if xf < g.styles.len() && g.styles[xf] != 0 { tab.sheet.set_style(r, c, g.styles[xf]) }
+}
+
+/// A formula record waiting for its text result, or pointing at a shared formula.
+struct Pending { r: u64, c: u64, xf: u64, formula: str }
+
+/// The text result of a formula, which may run on into `CONTINUE` records.
+fn result_string(data: [u8], recs: Vec<Rec>, first: u64, eight: bool) -> str {
+    let at = recs[first].at
+    let left = u16_of(data, at)
+    if !eight { return biff_string(data, at + 2, std.num.min(left, recs[first].len), false) }
+    let part = first
+    let from = at + 2
+    let text = ""
+    loop {
+        let end = recs[part].at + recs[part].len
+        if from < end {
+            let two = u8_of(data, from) & 1 != 0
+            let size: u64 = if two { 2 } else { 1 }
+            let fit = std.num.min(left, (end - from - 1) / size)
+            text.push(biff_string(data, from, fit, true))
+            left -= fit
+        }
+        if left == 0 || part + 1 >= recs.len() || recs[part + 1].kind != 0x3C { break }
+        part += 1
+        from = recs[part].at
+    }
+    move text
+}
+
+fn read_biff_sheet(data: [u8], recs: Vec<Rec>, first: u64, g: Globals, eight: bool, mut tab: Tab) {
+    // Shared formulas: the tokens are stored once, at their first cell.
+    let shared: Map<u64, u64> = Map.new()
+    for i in first + 1..recs.len() {
+        if recs[i].kind == 0x0A { break }
+        if recs[i].kind == 0x4BC { shared.insert(cell_id(u16_of(data, recs[i].at), u8_of(data, recs[i].at + 4)), i) }
+    }
+    let waiting: Option<Pending> = .None
+    // A chart inside a sheet is a stream of its own; its records are not cells.
+    let depth: u64 = 0
+    for i in first + 1..recs.len() {
+        let kind = recs[i].kind
+        let at = recs[i].at
+        let len = recs[i].len
+        if kind == 0x809 {
+            depth += 1
+            continue
+        }
+        if kind == 0x0A {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        if depth > 0 { continue }
+        let r = u16_of(data, at)
+        let c = u16_of(data, at + 2)
+        let xf = u16_of(data, at + 4)
+        if kind == 0xFD {
+            let n = u32_of(data, at + 6)
+            if n < g.strings.len() { put_styled(mut tab, r, c, g, xf, "", g.strings[n], true) }
+        } else if kind == 0x204 || kind == 0xD6 {
+            put_styled(mut tab, r, c, g, xf, "", biff_string(data, at + 8, u16_of(data, at + 6), eight, g.latin), true)
+        } else if kind == 0x203 {
+            put_styled(mut tab, r, c, g, xf, "", exact_text(f64_of(data, at + 6)), false)
+        } else if kind == 0x27E {
+            put_styled(mut tab, r, c, g, xf, "", exact_text(rk_of(data, at + 6)), false)
+        } else if kind == 0xBD && len >= 6 {
+            for k in 0..(len - 6) / 6 {
+                put_styled(mut tab, r, c + k, g, u16_of(data, at + 4 + 6 * k), "", exact_text(rk_of(data, at + 6 + 6 * k)), false)
+            }
+        } else if kind == 0x205 {
+            let value = if u8_of(data, at + 7) != 0 { error_name(u8_of(data, at + 6)) } else if u8_of(data, at + 6) != 0 { "TRUE" } else { "FALSE" }
+            put_styled(mut tab, r, c, g, xf, "", value, false)
+        } else if kind == 0x201 {
+            put_styled(mut tab, r, c, g, xf, "", "", false)
+        } else if kind == 0x7D {
+            let first_col = u16_of(data, at)
+            let last_col = u16_of(data, at + 2)
+            let points = std.num.clamp((u16_of(data, at + 4) * 7 / 256).to_i64(), 24, 4000).to_u32()
+            if last_col < first_col + 200 {
+                for col in first_col..=last_col {
+                    if col < COLS { tab.widths[col] = points }
+                }
+            }
+        } else if kind == 0x06 {
+            let length = u16_of(data, at + 20)
+            let start = at + 22
+            let text = ""
+            if length > 0 && start + length <= data.len() {
+                let from = start
+                let until = start + length
+                // `ptgExp`: the formula is the shared one anchored at the named cell.
+                if u8_of(data, start) == 1 && shared.get_cloned(cell_id(u16_of(data, start + 1), u16_of(data, start + 3))) is .Some(at_shared) {
+                    let body = recs[at_shared].at
+                    from = body + 10
+                    until = std.num.min(from + u16_of(data, body + 8), body + recs[at_shared].len)
+                }
+                let sheets: Vec<str> = []
+                for name in g.refs { sheets.push(name.clone()) }
+                if until >= from && formula_text(data[from..until], Site { r, c, sheets }) is .Some(found) { text = move found }
+            }
+            if u16_of(data, at + 12) != 0xFFFF {
+                put_styled(mut tab, r, c, g, xf, move text, exact_text(f64_of(data, at + 6)), false)
+            } else {
+                let result = u8_of(data, at + 6)
+                if result == 0 {
+                    waiting = .Some(Pending { r, c, xf, formula: move text })
+                } else if result == 1 {
+                    put_styled(mut tab, r, c, g, xf, move text, if u8_of(data, at + 8) != 0 { "TRUE" } else { "FALSE" }, false)
+                } else if result == 2 {
+                    put_styled(mut tab, r, c, g, xf, move text, error_name(u8_of(data, at + 8)), false)
+                } else {
+                    put_styled(mut tab, r, c, g, xf, move text, "", false)
+                }
+            }
+        } else if kind == 0x207 {
+            if std.mem.replace(mut waiting, .None) is .Some(p) {
+                put_styled(mut tab, p.r, p.c, g, p.xf, p.formula.clone(), result_string(data, recs, i, eight), true)
+            }
+        }
+    }
+}
+
+pub fn read_biff(data: [u8]) -> Option<Book> {
+    let stream = ole_workbook(data)?
+    let bytes = stream.view_of()
+    if u16_of(bytes, 0) != 0x809 { return .None }
+    let eight = u16_of(bytes, 4) == 0x600
+    let recs = records(bytes)
+    let g = globals(bytes, recs, eight)
+    let tabs: Vec<Tab> = []
+    for i in 0..g.starts.len() {
+        let first: u64 = recs.len()
+        for k in 0..recs.len() {
+            if recs[k].at == g.starts[i] + 4 && recs[k].kind == 0x809 {
+                first = k
+                break
+            }
+        }
+        if first == recs.len() { continue }
+        let tab = Tab.new(g.names[i].clone())
+        read_biff_sheet(bytes, recs, first, g, eight, mut tab)
+        tabs.push(move tab)
+    }
+    if tabs.is_empty() { return .None }
+    .Some(Book.from_tabs(move tabs))
+}

@@ -288,3 +288,34 @@ test "an xlsx file gives back sheets, formulas, styles and text that looks like 
     let k = Calc.new()
     assert back.sheet.raw(0, 27) == "=Первый!A2*2" && k.value(back, 1, 0, 27).show() == "25"
 }
+
+test "every text and package format gives back values and formulas" {
+    let b = Book.new()
+    b.name = "Лист A"
+    b.sheet.set(0, 0, "Чай")
+    b.sheet.set(0, 1, "2,5")
+    b.sheet.set(0, 2, "=B1*4")
+    b.sheet.set(1, 0, "'007")
+    for ext in ["ods", "xml", "html", "mht", "slk"] {
+        let path = "x.$ext"
+        let data = encode(b, path) ?? []
+        let back = decode(data.view_of(), path) ?? Book.new()
+        let k = Calc.new()
+        assert back.sheet.raw(0, 0) == "Чай"
+        assert k.value(back, 0, 0, 2).show() == "10"
+        assert back.sheet.raw(0, 2) == "=B1*4"
+        assert back.sheet.raw(1, 0) == "'007"
+    }
+    // DIF keeps values only.
+    let data = encode(b, "x.dif") ?? []
+    let back = decode(data.view_of(), "x.dif") ?? Book.new()
+    assert back.sheet.raw(0, 0) == "Чай" && back.sheet.raw(0, 2) == "10"
+}
+
+test "binary formula tokens turn back into text" {
+    // SUM($A$1:A2) * 2, standing in C3.
+    let tokens: Vec<u8> = [0x25, 0, 0, 1, 0, 0, 0, 0, 0xC0, 0x19, 0x10, 0, 0, 0x1E, 2, 0, 0x05]
+    let text = formula_text(tokens.view_of(), Site { r: 2, c: 2, sheets: [] }) ?? ""
+    assert text == "SUM($$A$$1:A2)*2"
+    assert read_biff(tokens.view_of()) is .None
+}

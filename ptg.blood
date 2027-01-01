@@ -1,0 +1,301 @@
+namespace exqel
+
+// Formulas in the binary Excel formats are stored as tokens in reverse Polish order. This turns
+// them back into text. Anything not understood gives `.None`, and the cell keeps its value only.
+
+/// Little-endian reads that answer zero past the end.
+pub fn u8_of(data: [u8], at: u64) -> u64 { if at < data.len() { data[at].to_u64() } else { 0 } }
+
+pub fn u16_of(data: [u8], at: u64) -> u64 { u8_of(data, at) + u8_of(data, at + 1) * 256 }
+
+pub fn u32_of(data: [u8], at: u64) -> u64 { u16_of(data, at) + u16_of(data, at + 2) * 65536 }
+
+pub fn f64_of(data: [u8], at: u64) -> f64 {
+    let bits = u32_of(data, at) | (u32_of(data, at + 4) << 32)
+    std.f64.from_bits(bits)
+}
+
+/// A 30-bit number as `RK` records pack it.
+pub fn rk_of(data: [u8], at: u64) -> f64 {
+    let v = u32_of(data, at)
+    let x = if v & 2 != 0 {
+        let n = (v >> 2).to_i64()
+        (if n >= 0x20000000 { n - 0x40000000 } else { n }).to_f64()
+    } else {
+        std.f64.from_bits((v & 0xFFFFFFFC) << 32)
+    }
+    if v & 1 != 0 { x / 100.0 } else { x }
+}
+
+pub fn utf16_of(data: [u8], at: u64, chars: u64) -> str {
+    let out = ""
+    let high: u64 = 0
+    for i in 0..chars {
+        if at + 2 * i + 1 >= data.len() { break }
+        let u = u16_of(data, at + 2 * i)
+        if u >= 0xD800 && u < 0xDC00 {
+            high = u
+            continue
+        }
+        if u >= 0xDC00 && u < 0xE000 {
+            if high != 0 { out.push(std.text.from_scalar((0x10000 + (high - 0xD800) * 1024 + (u - 0xDC00)).to_u32())) }
+            high = 0
+            continue
+        }
+        out.push(std.text.from_scalar(u.to_u32()))
+    }
+    move out
+}
+
+/// A stored number with all its digits, without a useless `.0`.
+pub fn exact_text(x: f64) -> str {
+    let text = "$x"
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+}
+
+pub fn error_name(code: u64) -> str {
+    if code == 0x07 { return "#DIV/0!" }
+    if code == 0x0F { return "#VALUE!" }
+    if code == 0x17 { return "#REF!" }
+    if code == 0x1D { return "#NAME?" }
+    if code == 0x24 { return "#NUM!" }
+    if code == 0x2A { return "#N/A" }
+    "#NULL!"
+}
+
+/// `(name, argument count)`; a count of 255 means the token says how many.
+fn function_of(id: u64) -> (str, u64) {
+    match id {
+        0 => ("COUNT", 255)
+        1 => ("IF", 255)
+        2 => ("ISNA", 1)
+        3 => ("ISERROR", 1)
+        4 => ("SUM", 255)
+        5 => ("AVERAGE", 255)
+        6 => ("MIN", 255)
+        7 => ("MAX", 255)
+        8 => ("ROW", 255)
+        9 => ("COLUMN", 255)
+        10 => ("NA", 0)
+        15 => ("SIN", 1)
+        16 => ("COS", 1)
+        17 => ("TAN", 1)
+        19 => ("PI", 0)
+        20 => ("SQRT", 1)
+        21 => ("EXP", 1)
+        22 => ("LN", 1)
+        23 => ("LOG10", 1)
+        24 => ("ABS", 1)
+        25 => ("INT", 1)
+        26 => ("SIGN", 1)
+        27 => ("ROUND", 2)
+        28 => ("LOOKUP", 255)
+        29 => ("INDEX", 255)
+        30 => ("REPT", 2)
+        31 => ("MID", 3)
+        32 => ("LEN", 1)
+        33 => ("VALUE", 1)
+        34 => ("TRUE", 0)
+        35 => ("FALSE", 0)
+        36 => ("AND", 255)
+        37 => ("OR", 255)
+        38 => ("NOT", 1)
+        39 => ("MOD", 2)
+        48 => ("TEXT", 2)
+        63 => ("RAND", 0)
+        64 => ("MATCH", 255)
+        65 => ("DATE", 3)
+        74 => ("NOW", 0)
+        101 => ("HLOOKUP", 255)
+        102 => ("VLOOKUP", 255)
+        105 => ("ISREF", 1)
+        109 => ("LOG", 255)
+        112 => ("LOWER", 1)
+        113 => ("UPPER", 1)
+        115 => ("LEFT", 255)
+        116 => ("RIGHT", 255)
+        117 => ("EXACT", 2)
+        118 => ("TRIM", 1)
+        124 => ("FIND", 255)
+        169 => ("COUNTA", 255)
+        212 => ("ROUNDUP", 2)
+        213 => ("ROUNDDOWN", 2)
+        221 => ("TODAY", 0)
+        337 => ("POWER", 2)
+        345 => ("SUMIF", 255)
+        346 => ("COUNTIF", 2)
+        347 => ("COUNTBLANK", 1)
+        _ => ("", 0)
+    }
+}
+
+/// Where a formula stands, and what its 3-D references point at.
+pub struct Site {
+    pub r: u64
+    pub c: u64
+    /// `.xlsb` writes rows in four bytes, `.xls` in two.
+    pub wide: bool = false
+    /// Sheet names in the order of the file's reference table.
+    pub sheets: Vec<str>
+}
+
+/// A reference; `relative` means the stored numbers are offsets from the cell (shared formulas).
+fn ref_text(row: u64, col: u64, site: Site, relative: bool) -> str {
+    let row_relative = col & 0x8000 != 0
+    let col_relative = col & 0x4000 != 0
+    let r = row.to_i64()
+    let c = (col & 0x3FFF).to_i64()
+    if relative && row_relative {
+        let limit: i64 = if site.wide { 0x100000 } else { 0x10000 }
+        if r >= limit / 2 { r -= limit }
+        r += site.r.to_i64()
+        r = (r + limit) % limit
+    }
+    if relative && col_relative {
+        let bits: i64 = if site.wide { 0x4000 } else { 0x100 }
+        if c >= bits / 2 { c -= bits }
+        c = (c + site.c.to_i64() + bits) % bits
+    }
+    if r < 0 || r >= ROWS.to_i64() || c < 0 || c >= COLS.to_i64() { return "#REF!" }
+    "${if col_relative { "" } else { "$$" }}${col_name(c.to_u64())}${if row_relative { "" } else { "$$" }}${r + 1}"
+}
+
+fn one_ref(data: [u8], at: u64, site: Site, relative: bool) -> (str, u64) {
+    if site.wide { return (ref_text(u32_of(data, at), u16_of(data, at + 4), site, relative), 6) }
+    (ref_text(u16_of(data, at), u16_of(data, at + 2), site, relative), 4)
+}
+
+fn area_ref(data: [u8], at: u64, site: Site, relative: bool) -> (str, u64) {
+    if site.wide {
+        let first = ref_text(u32_of(data, at), u16_of(data, at + 8), site, relative)
+        let last = ref_text(u32_of(data, at + 4), u16_of(data, at + 10), site, relative)
+        return ("$first:$last", 12)
+    }
+    let first = ref_text(u16_of(data, at), u16_of(data, at + 4), site, relative)
+    let last = ref_text(u16_of(data, at + 2), u16_of(data, at + 6), site, relative)
+    ("$first:$last", 8)
+}
+
+fn sheet_prefix_text(site: Site, index: u64) -> Option<str> {
+    if index >= site.sheets.len() || site.sheets[index].is_empty() { return .None }
+    let name = site.sheets[index].clone()
+    if name.contains(" ") || name.contains("-") { .Some("'$name'!") } else { .Some("$name!") }
+}
+
+fn pop(mut stack: Vec<str>) -> Option<str> { (try stack.pop()).ok() }
+
+/// The text of the tokens, without `=`.
+pub fn formula_text(data: [u8], site: Site) -> Option<str> {
+    let stack: Vec<str> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let token = u8_of(data, at)
+        at += 1
+        // Classes of the same token (reference, value, array) differ in two bits.
+        let kind = if token >= 0x20 { (token & 0x1F) | 0x20 } else { token }
+        if kind >= 0x03 && kind <= 0x11 {
+            let b = pop(mut stack)?
+            let a = pop(mut stack)?
+            let op = match kind { 3 => "+", 4 => "-", 5 => "*", 6 => "/", 7 => "^", 8 => "&", 9 => "<", 10 => "<=", 11 => "=", 12 => ">=", 13 => ">", 14 => "<>", 17 => ":", _ => "" }
+            if op.is_empty() { return .None }
+            stack.push("$a$op$b")
+        } else if kind == 0x12 || kind == 0x13 {
+            let a = pop(mut stack)?
+            stack.push(if kind == 0x13 { "-$a" } else { move a })
+        } else if kind == 0x14 {
+            let a = pop(mut stack)?
+            stack.push("$a%")
+        } else if kind == 0x15 {
+            let a = pop(mut stack)?
+            stack.push("($a)")
+        } else if kind == 0x16 {
+            stack.push("")
+        } else if kind == 0x17 {
+            let n = if site.wide { u16_of(data, at) } else { u8_of(data, at) }
+            let text = ""
+            if site.wide {
+                text = utf16_of(data, at + 2, n)
+                at += 2 + 2 * n
+            } else {
+                let two = u8_of(data, at + 1) & 1 != 0
+                if two {
+                    text = utf16_of(data, at + 2, n)
+                    at += 2 + 2 * n
+                } else {
+                    if at + 2 + n > data.len() { return .None }
+                    text = from_cp1251(data[at + 2..at + 2 + n])
+                    at += 2 + n
+                }
+            }
+            stack.push("\"${text.replace("\"", "\"\"")}\"")
+        } else if kind == 0x19 {
+            let flags = u8_of(data, at)
+            let value = u16_of(data, at + 1)
+            at += 3
+            if flags & 0x04 != 0 { at += (value + 1) * 2 }
+            if flags & 0x10 != 0 {
+                let a = pop(mut stack)?
+                stack.push("SUM($a)")
+            }
+        } else if kind == 0x1C {
+            stack.push(error_name(u8_of(data, at)))
+            at += 1
+        } else if kind == 0x1D {
+            stack.push(if u8_of(data, at) != 0 { "TRUE" } else { "FALSE" })
+            at += 1
+        } else if kind == 0x1E {
+            stack.push("${u16_of(data, at)}")
+            at += 2
+        } else if kind == 0x1F {
+            stack.push(format_num(f64_of(data, at)))
+            at += 8
+        } else if kind == 0x21 || kind == 0x22 {
+            let argc: u64 = 0
+            if kind == 0x22 {
+                argc = u8_of(data, at) & 0x7F
+                at += 1
+            }
+            let id = u16_of(data, at) & 0x7FFF
+            at += 2
+            let (name, fixed_count) = function_of(id)
+            if name.is_empty() || kind == 0x21 && fixed_count == 255 { return .None }
+            if kind == 0x21 { argc = fixed_count }
+            if argc > stack.len() { return .None }
+            let from = stack.len() - argc
+            let args = ""
+            for i in from..stack.len() {
+                if i > from { args.push(",") }
+                args.push(stack[i])
+            }
+            for _ in 0..argc { let _ = pop(mut stack) }
+            stack.push("$name($args)")
+        } else if kind == 0x24 || kind == 0x2C {
+            let (text, used) = one_ref(data, at, site, kind == 0x2C)
+            at += used
+            stack.push(move text)
+        } else if kind == 0x25 || kind == 0x2D {
+            let (text, used) = area_ref(data, at, site, kind == 0x2D)
+            at += used
+            stack.push(move text)
+        } else if kind == 0x2A {
+            at += if site.wide { 6 } else { 4 }
+            stack.push("#REF!")
+        } else if kind == 0x2B {
+            at += if site.wide { 12 } else { 8 }
+            stack.push("#REF!")
+        } else if kind == 0x3A || kind == 0x3B {
+            let prefix = sheet_prefix_text(site, u16_of(data, at))?
+            at += 2
+            let (text, used) = if kind == 0x3A { one_ref(data, at, site, false) } else { area_ref(data, at, site, false) }
+            at += used
+            stack.push("$prefix$text")
+        } else if kind == 0x29 || kind == 0x26 {
+            // A hint wrapped round a sub-expression: its tokens follow.
+            at += if kind == 0x26 { 6 } else { 2 }
+        } else {
+            return .None
+        }
+    }
+    if stack.len() != 1 { return .None }
+    .Some(stack[0].clone())
+}
