@@ -1,0 +1,97 @@
+namespace exqel
+
+pub const DEFAULT_WIDTH: u32 = 104
+
+/// A sheet that is not on screen.
+pub struct Tab {
+    pub name: str
+    pub sheet: Sheet
+    pub widths: Vec<u32>
+}
+
+/// A whole workbook. The sheet on screen lives in `sheet` and `widths`; the others wait in `rest`,
+/// in order, with the shown one left out at position `at`.
+pub struct Book {
+    pub sheet: Sheet
+    pub widths: Vec<u32>
+    pub name: str
+    pub rest: Vec<Tab>
+    pub at: u64 = 0
+}
+
+pub fn plain_widths() -> Vec<u32> { Vec.filled(COLS, DEFAULT_WIDTH) }
+
+pub fn Tab.new(move name: str) -> Tab { Tab { name: move name, sheet: Sheet.new(), widths: plain_widths() } }
+
+pub fn Book.new() -> Book { Book { sheet: Sheet.new(), widths: plain_widths(), name: "Лист1", rest: [] } }
+
+pub fn Book.count(b: Book) -> u64 { b.rest.len() + 1 }
+
+pub fn Book.name_of(b: Book, i: u64) -> str {
+    if i == b.at { return b.name.clone() }
+    b.rest[if i < b.at { i } else { i - 1 }].name.clone()
+}
+
+/// The sheet called `name`, ignoring letter case.
+pub fn Book.find(b: Book, name: str) -> Option<u64> {
+    let want = upper(name)
+    for i in 0..b.count() {
+        if upper(b.name_of(i)) == want { return .Some(i) }
+    }
+    .None
+}
+
+/// The same sheets back to front, so that they can be taken off the end one by one.
+fn reversed(move tabs: Vec<Tab>) -> Vec<Tab> {
+    let out: Vec<Tab> = []
+    while (try tabs.pop()).ok() is .Some(tab) { out.push(move tab) }
+    move out
+}
+
+/// Every sheet in order; the book is left empty.
+pub fn Book.take_tabs(mut b: Book) -> Vec<Tab> {
+    let shown = Tab {
+        name: std.mem.replace(mut b.name, ""),
+        sheet: std.mem.replace(mut b.sheet, Sheet.new()),
+        widths: std.mem.replace(mut b.widths, []),
+    }
+    let others = reversed(std.mem.replace(mut b.rest, []))
+    let out: Vec<Tab> = []
+    while out.len() < b.at && (try others.pop()).ok() is .Some(tab) { out.push(move tab) }
+    out.push(move shown)
+    while (try others.pop()).ok() is .Some(tab) { out.push(move tab) }
+    move out
+}
+
+/// Puts `tabs` into the book and shows number `at`.
+pub fn Book.set_tabs(mut b: Book, move tabs: Vec<Tab>, at: u64) {
+    let shown = std.num.min(at, if tabs.is_empty() { 0 } else { tabs.len() - 1 })
+    let waiting = reversed(move tabs)
+    let rest: Vec<Tab> = []
+    let i: u64 = 0
+    while (try waiting.pop()).ok() is .Some(tab) {
+        if i == shown {
+            let Tab { name, sheet, widths } = move tab
+            b.name = move name
+            b.sheet = move sheet
+            b.widths = move widths
+        } else {
+            rest.push(move tab)
+        }
+        i += 1
+    }
+    b.rest = move rest
+    b.at = shown
+}
+
+pub fn Book.from_tabs(move tabs: Vec<Tab>) -> Book {
+    let b = Book.new()
+    if !tabs.is_empty() { b.set_tabs(move tabs, 0) }
+    move b
+}
+
+pub fn Book.switch(mut b: Book, to: u64) {
+    if to == b.at || to >= b.count() { return }
+    let tabs = b.take_tabs()
+    b.set_tabs(move tabs, to)
+}

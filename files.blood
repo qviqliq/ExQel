@@ -1,62 +1,95 @@
 namespace exqel
 
-/// A whole workbook: cells, their styles and the column widths.
-pub struct Book {
-    pub sheet: Sheet
-    pub widths: Vec<u32>
+pub fn extension(path: str) -> str {
+    let up = upper(path)
+    let parts: Vec<str> = []
+    for p in up.split(".") { parts.push(p.clone()) }
+    if parts.len() < 2 { "" } else { parts[parts.len() - 1].clone() }
 }
 
-pub const DEFAULT_WIDTH: u32 = 104
+pub fn is_csv(path: str) -> bool { extension(path) == "CSV" }
 
-pub fn Book.new() -> Book { Book { sheet: Sheet.new(), widths: Vec.filled(COLS, DEFAULT_WIDTH) } }
-
-pub fn is_csv(path: str) -> bool { upper(path).ends_with(".CSV") }
-
-/// `.csv` keeps values and formulas only; any other name keeps styles and widths too.
-pub fn encode(b: Book, path: str) -> str {
-    if is_csv(path) { to_csv(b.sheet) } else { to_native(b) }
+fn text_of(data: [u8]) -> Option<str> {
+    (try std.text.from_utf8_slice(data)).ok()
 }
 
-pub fn decode(text: str, path: str) -> Option<Book> {
+fn bytes_of(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out.view_of().to_vec()
+}
+
+/// `.csv` keeps values and formulas of the shown sheet; any other name keeps everything.
+pub fn encode(b: Book, path: str) -> Option<Vec<u8>> {
+    if is_csv(path) { return .Some(bytes_of(to_csv(b.sheet))) }
+    .Some(bytes_of(to_native(b)))
+}
+
+pub fn decode(data: [u8], path: str) -> Option<Book> {
+    let text = text_of(data)?
     if is_csv(path) {
         let sheet = from_csv(text)?
-        return .Some(Book { sheet: move sheet, widths: Vec.filled(COLS, DEFAULT_WIDTH) })
+        let b = Book.new()
+        b.sheet = move sheet
+        return .Some(move b)
     }
     from_native(text)
 }
 
 const MAGIC: str = "exqel 1"
 
-/// CSV records `c,row,col,style,text` for cells and `w,col,width` for columns.
+fn write_text_field(mut out: std.bytes.Bytes, text: str) {
+    let bytes = std.bytes.of_str(text)
+    csv.write_field(mut out, bytes.view_of(), csv.Options.rfc4180())
+}
+
+fn write_sheet(mut out: std.bytes.Bytes, name: str, sheet: Sheet, widths: Vec<u32>) {
+    out.push_str("s,")
+    write_text_field(mut out, name)
+    out.push_byte('\n')
+    for c in 0..widths.len() {
+        if widths[c] != DEFAULT_WIDTH { out.push_str("w,$c,${widths[c]}\n") }
+    }
+    for id in sheet.ids() {
+        let r = id / COLS
+        let c = id % COLS
+        out.push_str("c,$r,$c,${sheet.style(r, c)},")
+        write_text_field(mut out, sheet.raw(r, c))
+        if sheet.cached.get_cloned(id) is .Some(told) {
+            out.push_byte(',')
+            write_text_field(mut out, told)
+        }
+        out.push_byte('\n')
+    }
+}
+
+/// CSV records: `s,name` starts a sheet, then `w,col,width` and `c,row,col,style,text[,cached]`.
 pub fn to_native(b: Book) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str(MAGIC)
     out.push_byte('\n')
-    for c in 0..b.widths.len() {
-        if b.widths[c] != DEFAULT_WIDTH { out.push_str("w,$c,${b.widths[c]}\n") }
-    }
-    for r in 0..ROWS {
-        for c in 0..COLS {
-            let id = cell_id(r, c)
-            if !b.sheet.cells.contains(id) && !b.sheet.styles.contains(id) { continue }
-            out.push_str("c,$r,$c,${b.sheet.style(r, c)},")
-            let bytes = std.bytes.of_str(b.sheet.raw(r, c))
-            csv.write_field(mut out, bytes.view_of(), csv.Options.rfc4180())
-            out.push_byte('\n')
+    for i in 0..b.count() {
+        if i == b.at {
+            write_sheet(mut out, b.name, b.sheet, b.widths)
+        } else {
+            let k = if i < b.at { i } else { i - 1 }
+            write_sheet(mut out, b.rest[k].name, b.rest[k].sheet, b.rest[k].widths)
         }
     }
-    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+    text_of(out.view_of()) ?? ""
 }
 
 fn number_field(rec: csv.OwnedRecord, i: u64, limit: u64) -> Option<u64> {
-    let text = (try std.text.from_utf8_slice(rec.field(i))).ok()?
+    let text = text_of(rec.field(i))?
     let n = (try std.num.parse_u64(text)).ok()?
     if n < limit { .Some(n) } else { .None }
 }
 
 pub fn from_native(text: str) -> Option<Book> {
     if !text.starts_with(MAGIC) { return .None }
-    let b = Book.new()
+    let tabs: Vec<Tab> = []
+    let tab = Tab.new("Лист1")
+    let named = false
     let bytes = std.bytes.of_str(text)
     let data = bytes.view_of()
     let cur = csv.Cursor.new(0, 1)
@@ -67,20 +100,27 @@ pub fn from_native(text: str) -> Option<Book> {
             .Err(_) => return .None
         }
         if row is .None { break }
-        if rec.len() == 3 {
+        if rec.len() == 2 {
+            let name = text_of(rec.field(1))?
+            if named { tabs.push(std.mem.replace(mut tab, Tab.new("Лист1"))) }
+            tab.name = move name
+            named = true
+        } else if rec.len() == 3 {
             let c = number_field(rec, 1, COLS)?
-            let w = number_field(rec, 2, 1000)?
-            b.widths[c] = std.num.max(w.to_u32(), 24)
-        } else if rec.len() == 5 {
+            let w = number_field(rec, 2, 4000)?
+            tab.widths[c] = std.num.max(w.to_u32(), 24)
+        } else if rec.len() == 5 || rec.len() == 6 {
             let r = number_field(rec, 1, ROWS)?
             let c = number_field(rec, 2, COLS)?
             let style = number_field(rec, 3, 0xFFFFFFFF)?
-            let cell = (try std.text.from_utf8_slice(rec.field(4))).ok()?
-            b.sheet.set(r, c, move cell)
-            b.sheet.set_style(r, c, style.to_u32())
+            let cell = text_of(rec.field(4))?
+            tab.sheet.set(r, c, move cell)
+            tab.sheet.set_style(r, c, style.to_u32())
+            if rec.len() == 6 { tab.sheet.cached.insert(cell_id(r, c), text_of(rec.field(5))?) }
         }
     }
-    .Some(move b)
+    tabs.push(move tab)
+    .Some(Book.from_tabs(move tabs))
 }
 
 /// The shown values, as other programs expect on the clipboard: tabs and line breaks.

@@ -142,10 +142,12 @@ fn press(mut s: State, key: ui.KeyIn, cmd: bool, shift: bool, alt: bool, seen: S
             }
         }
         .PageUp => {
+            if cmd { return run(mut s, .PrevSheet, seen) }
             s.commit()
             if alt { s.go(0, 0 - across, shift, seen) } else { s.go(0 - page, 0, shift, seen) }
         }
         .PageDown => {
+            if cmd { return run(mut s, .NextSheet, seen) }
             s.commit()
             if alt { s.go(0, across, shift, seen) } else { s.go(page, 0, shift, seen) }
         }
@@ -157,6 +159,9 @@ fn press(mut s: State, key: ui.KeyIn, cmd: bool, shift: bool, alt: bool, seen: S
             9 => return run(mut s, .Recalc, seen)
             10 => return run(mut s, .Options, seen)
             12 => return run(mut s, .SaveAs, seen)
+            11 => {
+                if shift { return run(mut s, .AddSheet, seen) }
+            }
             _ => {}
         }
         _ => {}

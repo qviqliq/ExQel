@@ -76,7 +76,7 @@ pub fn main() -> u8 {
         let state = match move opened {
             .Some(state) => move state
             .None => {
-                std.sys.Stdio.eprintln("exqel: cannot read the file: it is not a table of at most 200 rows and 26 columns")
+                std.sys.Stdio.eprintln("exqel: cannot read the file: it is damaged or in a format ExQel does not read")
                 return 1
             }
         }

@@ -4,19 +4,38 @@ namespace exqel
 
 fn spare_path(path: str) -> str { "$path.autosave" }
 
-fn read_book(path: str, named: str) -> Option<Book> needs { std.sys.Fs } {
-    let text: Option<str> = try std.sys.Fs.read_text(path)
-    let text = text?
-    decode(text, named)
+fn read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    move data
+}
+
+fn write_bytes(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let done = try std.sys.Fs.write(path, data)
+    done.is_ok()
+}
+
+fn read_book(path: str) -> Option<Book> needs { std.sys.Fs } {
+    let data = read_bytes(path)?
+    decode(data.view_of(), path)
+}
+
+/// Whether saving back to this name keeps everything ExQel knows.
+fn is_own(path: str) -> bool {
+    let e = extension(path)
+    e == "EXQEL" || e == "CSV" || e == ""
 }
 
 /// Opens `path`, or an unsaved copy left by a window that closed with changes.
 pub fn open_state(move path: str, settings: Settings) -> Option<State> needs { std.sys.Fs } {
-    let book = if std.sys.Fs.exists(path) ?? false { read_book(path, path)? } else { Book.new() }
+    let book = if std.sys.Fs.exists(path) ?? false { read_book(path)? } else { Book.new() }
     let s = State.new(move path, move book, settings)
-    let spare = spare_path(s.path)
-    if (std.sys.Fs.exists(spare) ?? false) && read_book(spare, s.path) is .Some(found) {
+    s.foreign = !is_own(s.path) && (std.sys.Fs.exists(s.path) ?? false)
+    // The unsaved copy is always in ExQel's own format, whatever the file is.
+    let spare = read_bytes(spare_path(s.path))
+    if spare is .Some(data) && text_of(data.view_of()) is .Some(text) && from_native(text) is .Some(found) {
+        let foreign = s.foreign
         s.load(move found)
+        s.foreign = foreign
         s.rev += 1
         s.note = "Восстановлены несохранённые изменения"
     }
@@ -24,25 +43,29 @@ pub fn open_state(move path: str, settings: Settings) -> Option<State> needs { s
 }
 
 pub fn save(mut s: State, move path: str) needs { std.sys.Fs } {
-    let text = encode(s.book, path)
-    match try std.sys.write_text(path, text) {
-        .Ok(_) => {
-            if std.sys.Fs.exists(spare_path(s.path)) ?? false {
-                let removed = try std.sys.Fs.remove(spare_path(s.path))
-                if removed.is_err() { s.note = "Не удалось удалить старую автокопию" }
-            }
-            s.saved_rev = s.rev
-            s.note = if is_csv(path) { "Сохранено. CSV не хранит оформление" } else { "Сохранено в $path" }
-            s.path = move path
+    let .Some(data) = encode(s.book, path) else {
+        s.note = "В этот формат ExQel не сохраняет: выберите другое расширение"
+        return
+    }
+    if write_bytes(path, data) {
+        if std.sys.Fs.exists(spare_path(s.path)) ?? false {
+            let removed = try std.sys.Fs.remove(spare_path(s.path))
+            if removed.is_err() { s.note = "Не удалось удалить старую автокопию" }
         }
-        .Err(_) => s.note = "Не удалось сохранить $path"
+        s.saved_rev = s.rev
+        s.foreign = false
+        s.note = if is_csv(path) { "Сохранено. CSV хранит только один лист без оформления" } else { "Сохранено в $path" }
+        s.path = move path
+    } else {
+        s.note = "Не удалось сохранить $path"
     }
 }
 
 pub fn open(mut s: State, move path: str) needs { std.sys.Fs } {
-    match read_book(path, path) {
+    match read_book(path) {
         .Some(book) => {
             s.load(move book)
+            s.foreign = !is_own(path)
             s.path = move path
             s.note = "Открыт ${s.path}"
         }
@@ -53,8 +76,9 @@ pub fn open(mut s: State, move path: str) needs { std.sys.Fs } {
 /// Keeps a copy of unsaved work beside the file.
 pub fn autosave(mut s: State) needs { std.sys.Fs } {
     if !s.settings.autosave || !s.dirty() { return }
-    let written = try std.sys.write_text(spare_path(s.path), encode(s.book, s.path))
-    if written.is_err() { s.note = "Внимание: автосохранение не работает, сохраните файл" }
+    if !write_bytes(spare_path(s.path), bytes_of(to_native(s.book))) {
+        s.note = "Внимание: автосохранение не работает, сохраните файл"
+    }
 }
 
 /// `%APPDATA%` on Windows, the home folder elsewhere.

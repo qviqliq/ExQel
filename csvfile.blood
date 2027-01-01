@@ -2,12 +2,7 @@ namespace exqel
 
 /// The sheet as CSV. Formulas are written as typed, so they survive a reopen.
 pub fn to_csv(s: Sheet) -> str {
-    let last_row: u64 = 0
-    let last_col: u64 = 0
-    for id in s.cells.keys_view() {
-        last_row = std.num.max(last_row, id / COLS + 1)
-        last_col = std.num.max(last_col, id % COLS + 1)
-    }
+    let (last_row, last_col) = s.extent()
     let out = std.bytes.Bytes.new()
     for r in 0..last_row {
         for c in 0..last_col {

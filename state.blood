@@ -7,7 +7,7 @@ const UNDO_LIMIT: u64 = 200
 pub struct Seen { w: u32, h: u32 }
 
 /// What a cell held before a change.
-struct Change { id: u64, text: str, style: u32 }
+struct Change { tab: u64, id: u64, text: str, style: u32, cached: Option<str> }
 
 /// A computed cell, ready to paint.
 pub struct Shown {
@@ -17,7 +17,7 @@ pub struct Shown {
 }
 
 @derive(Copy, Eq)
-pub enum Panel { Closed, Find, Replace, Goto, SaveAs, OpenPath, Options, Format }
+pub enum Panel { Closed, Find, Replace, Goto, SaveAs, OpenPath, Options, Format, Rename }
 
 pub struct State {
     pub book: Book
@@ -58,6 +58,10 @@ pub struct State {
     /// The text last put on the system clipboard, to tell our copy from another program's.
     pub clip_text: str = ""
     pub note: str = ""
+    /// The file is in another program's format and may hold more than was read.
+    pub foreign: bool = false
+    /// Formulas on screen whose values come from the file.
+    pub borrowed: u64 = 0
     /// A command that discards unsaved work waits for a second press.
     pub armed: Option<Cmd> = .None
 }
@@ -73,19 +77,33 @@ pub fn State.dirty(s: State) -> bool { s.rev != s.saved_rev }
 pub fn State.recalc(mut s: State) {
     s.shown = Map.new()
     s.stale = false
+    s.borrowed = s.book.sheet.cached.len()
     let calc = Calc.new()
-    for r in 0..ROWS {
-        for c in 0..COLS {
-            let id = cell_id(r, c)
-            if !s.book.sheet.cells.contains(id) { continue }
-            let shown = match calc.value(s.book.sheet, r, c) {
-                .Num(x) => Shown { text: format_value(x, s.book.sheet.style(r, c)), number: .Some(x) }
-                .Err(f) => Shown { text: f.label(), failed: true }
-                other => Shown { text: other.show() }
-            }
-            s.shown.insert(id, move shown)
+    for id in s.book.sheet.ids() {
+        if !s.book.sheet.cells.contains(id) { continue }
+        let r = id / COLS
+        let c = id % COLS
+        let shown = match calc.value(s.book, s.book.at, r, c) {
+            .Num(x) => Shown { text: format_value(x, s.book.sheet.style(r, c)), number: .Some(x) }
+            .Err(f) => Shown { text: f.label(), failed: true }
+            other => Shown { text: other.show() }
         }
+        s.shown.insert(id, move shown)
     }
+}
+
+/// Shows sheet `to`.
+pub fn State.show_sheet(mut s: State, to: u64) {
+    if to >= s.book.count() || to == s.book.at { return }
+    s.book.switch(to)
+    s.r = 0
+    s.c = 0
+    s.ar = 0
+    s.ac = 0
+    s.top = 0
+    s.left = 0
+    s.tab_from = .None
+    s.recalc()
 }
 
 /// The only way a cell changes, so that undo sees every change.
@@ -93,7 +111,8 @@ pub fn State.put(mut s: State, r: u64, c: u64, move text: str, style: u32) {
     let old = s.book.sheet.raw(r, c)
     let old_style = s.book.sheet.style(r, c)
     if old == text && old_style == style { return }
-    s.batch.push(Change { id: cell_id(r, c), text: move old, style: old_style })
+    let id = cell_id(r, c)
+    s.batch.push(Change { tab: s.book.at, id, text: move old, style: old_style, cached: s.book.sheet.cached.get_cloned(id) })
     s.book.sheet.set(r, c, move text)
     s.book.sheet.set_style(r, c, style)
 }
@@ -118,14 +137,16 @@ fn State.changed(mut s: State) {
     if s.settings.auto_calc { s.recalc() } else { s.stale = true }
 }
 
-fn apply(mut sheet: Sheet, move step: Vec<Change>) -> Vec<Change> {
+fn apply(mut b: Book, move step: Vec<Change>) -> Vec<Change> {
     let back: Vec<Change> = []
     while (try step.pop()).ok() is .Some(change) {
+        b.switch(change.tab)
         let r = change.id / COLS
         let c = change.id % COLS
-        back.push(Change { id: change.id, text: sheet.raw(r, c), style: sheet.style(r, c) })
-        sheet.set(r, c, change.text.clone())
-        sheet.set_style(r, c, change.style)
+        back.push(Change { tab: change.tab, id: change.id, text: b.sheet.raw(r, c), style: b.sheet.style(r, c), cached: b.sheet.cached.get_cloned(change.id) })
+        b.sheet.set(r, c, change.text.clone())
+        b.sheet.set_style(r, c, change.style)
+        if change.cached is .Some(told) { b.sheet.cached.insert(change.id, told.clone()) }
     }
     move back
 }
@@ -133,7 +154,7 @@ fn apply(mut sheet: Sheet, move step: Vec<Change>) -> Vec<Change> {
 pub fn State.undo_step(mut s: State) {
     let step = (try s.undo.pop()).ok()
     if step is .Some(step) {
-        s.redo.push(apply(mut s.book.sheet, step))
+        s.redo.push(apply(mut s.book, step))
         s.changed()
     } else {
         s.note = "Нечего отменять"
@@ -143,7 +164,7 @@ pub fn State.undo_step(mut s: State) {
 pub fn State.redo_step(mut s: State) {
     let step = (try s.redo.pop()).ok()
     if step is .Some(step) {
-        s.undo.push(apply(mut s.book.sheet, step))
+        s.undo.push(apply(mut s.book, step))
         s.changed()
     } else {
         s.note = "Нечего возвращать"
@@ -164,6 +185,7 @@ pub fn State.load(mut s: State, move book: Book) {
     s.ac = 0
     s.top = 0
     s.left = 0
+    s.foreign = false
     s.rev += 1
     s.saved_rev = s.rev
     s.recalc()

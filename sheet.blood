@@ -1,16 +1,40 @@
 namespace exqel
 
-pub const COLS: u64 = 26
-pub const ROWS: u64 = 200
+pub const COLS: u64 = 16_384
+pub const ROWS: u64 = 1_048_576
 const MAX_DEPTH: u64 = 600
 
 /// The table: only non-empty cells and non-default styles are stored.
 pub struct Sheet {
     pub cells: Map<u64, str>
     pub styles: Map<u64, u32>
+    /// What the program that wrote the file computed, for formulas ExQel cannot compute.
+    pub cached: Map<u64, str>
 }
 
-pub fn Sheet.new() -> Sheet { Sheet { cells: Map.new(), styles: Map.new() } }
+pub fn Sheet.new() -> Sheet { Sheet { cells: Map.new(), styles: Map.new(), cached: Map.new() } }
+
+/// The ids of the filled or styled cells, row by row.
+pub fn Sheet.ids(s: Sheet) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in s.cells.keys_view() { out.push(id) }
+    for id in s.styles.keys_view() {
+        if !s.cells.contains(id) { out.push(id) }
+    }
+    out.sort()
+    move out
+}
+
+/// `(rows, columns)` of the smallest corner block that holds everything.
+pub fn Sheet.extent(s: Sheet) -> (u64, u64) {
+    let rows: u64 = 0
+    let cols: u64 = 0
+    for id in s.cells.keys_view() {
+        rows = std.num.max(rows, id / COLS + 1)
+        cols = std.num.max(cols, id % COLS + 1)
+    }
+    (rows, cols)
+}
 
 pub fn cell_id(r: u64, c: u64) -> u64 { r * COLS + c }
 
@@ -23,6 +47,7 @@ pub fn Sheet.style(s: Sheet, r: u64, c: u64) -> u32 {
 }
 
 pub fn Sheet.set(mut s: Sheet, r: u64, c: u64, move text: str) {
+    let _ = s.cached.remove(cell_id(r, c))
     if text.is_empty() {
         let _ = s.cells.remove(cell_id(r, c))
     } else {
@@ -38,7 +63,16 @@ pub fn Sheet.set_style(mut s: Sheet, r: u64, c: u64, style: u32) {
     }
 }
 
-pub fn col_name(c: u64) -> str { std.text.from_scalar(65 + c.to_u32()) }
+/// `A`..`Z`, `AA`..`XFD`.
+pub fn col_name(c: u64) -> str {
+    let out = ""
+    let n = c + 1
+    while n > 0 {
+        out = "${std.text.from_scalar(65 + ((n - 1) % 26).to_u32())}$out"
+        n = (n - 1) / 26
+    }
+    move out
+}
 
 pub fn cell_name(r: u64, c: u64) -> str { "${col_name(c)}${r + 1}" }
 
@@ -92,7 +126,7 @@ pub fn literal(raw: str) -> Value {
     .Text(raw.clone())
 }
 
-/// Computed values of one pass over the sheet. Make a new one after any change.
+/// Computed values of one pass over the book. Make a new one after any change.
 pub struct Calc {
     memo: Map<u64, Value>
     busy: Set<u64>
@@ -101,18 +135,31 @@ pub struct Calc {
 
 pub fn Calc.new() -> Calc { Calc { memo: Map.new(), busy: Set.new(), depth: 0 } }
 
-pub fn Calc.value(mut k: Calc, s: Sheet, r: u64, c: u64) -> Value {
+/// The value of a cell of sheet `tab`.
+pub fn Calc.value(mut k: Calc, b: Book, tab: u64, r: u64, c: u64) -> Value {
+    if tab == b.at { return k.cell(b, b.sheet, tab, r, c) }
+    let i = if tab < b.at { tab } else { tab - 1 }
+    if i >= b.rest.len() { return .Err(.Ref) }
+    k.cell(b, b.rest[i].sheet, tab, r, c)
+}
+
+fn Calc.cell(mut k: Calc, b: Book, s: Sheet, tab: u64, r: u64, c: u64) -> Value {
     let id = cell_id(r, c)
     if !s.cells.contains(id) { return .Empty }
-    if k.memo.get_cloned(id) is .Some(done) { return move done }
+    let key = tab * ROWS * COLS + id
+    if k.memo.get_cloned(key) is .Some(done) { return move done }
     let raw = s.raw(r, c)
     if !raw.starts_with("=") { return literal(raw) }
-    if k.busy.contains(id) || k.depth >= MAX_DEPTH { return .Err(.Cycle) }
-    let _ = k.busy.insert(id)
+    if k.busy.contains(key) || k.depth >= MAX_DEPTH { return .Err(.Cycle) }
+    let _ = k.busy.insert(key)
     k.depth += 1
-    let out = evaluate(mut k, s, raw)
+    let out = evaluate(mut k, b, tab, raw)
     k.depth -= 1
-    let _ = k.busy.remove(id)
-    k.memo.insert(id, out.clone())
+    let _ = k.busy.remove(key)
+    // A function ExQel does not have: keep showing what the file said.
+    if out is .Err(fault) && (fault == .Name || fault == .Syntax) && s.cached.get_cloned(id) is .Some(told) {
+        out = literal(told)
+    }
+    k.memo.insert(key, out.clone())
     move out
 }

@@ -1,11 +1,11 @@
 namespace exqel
 
 fn shows(cells: [str], formula: str) -> str {
-    let s = Sheet.new()
-    for i in 0..cells.len() { s.set(i, 0, cells[i].clone()) }
-    s.set(0, 5, formula.clone())
+    let b = Book.new()
+    for i in 0..cells.len() { b.sheet.set(i, 0, cells[i].clone()) }
+    b.sheet.set(0, 5, formula.clone())
     let calc = Calc.new()
-    calc.value(s, 0, 5).show()
+    calc.value(b, 0, 0, 5).show()
 }
 
 test "arithmetic follows precedence" {
@@ -40,7 +40,7 @@ test "errors are shown, not crashes" {
     assert shows(cells.view_of(), "=1+") == "#ОШИБКА!"
     assert shows(cells.view_of(), "=(((") == "#ОШИБКА!"
     assert shows(cells.view_of(), "=SUM(") == "#ОШИБКА!"
-    assert shows(cells.view_of(), "=Z999") == "#ИМЯ?"
+    assert shows(cells.view_of(), "=ZZZZ9") == "#ИМЯ?"
 }
 
 test "a paste shifts relative references only" {

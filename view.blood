@@ -5,6 +5,7 @@ const HEAD_W: f32 = 48.0
 const TOOLS_H: f32 = 72.0
 const BAR_H: f32 = 30.0
 const STATUS_H: f32 = 28.0
+const TABS_H: f32 = 28.0
 
 /// What fits in the window: whole rows and columns, and the sizes of cells in points.
 @derive(Copy)
@@ -32,6 +33,7 @@ pub fn layout(s: State, seen: Seen) -> Layout {
         + (if s.settings.formula_bar { BAR_H } else { 0.0 })
         + (if s.settings.status_bar { STATUS_H } else { 0.0 })
         + (if s.settings.headings { row_h } else { 0.0 })
+        + TABS_H
         + panel_height(s.panel)
     let fit = std.f32.max(1.0, (seen.h.to_f32() - chrome) / row_h)
     let rows = std.num.min(fit.to_u64(), ROWS)
@@ -144,6 +146,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if s.settings.formula_bar { formula_bar(s, mut v, p) }
         grid(s, mut v, p, view, seen)
         v.spacer("rest", .Fill, .Fill)
+        tabs(s, mut v, p, seen)
         if s.settings.status_bar { status(s, mut v, p, seen) }
     }
 }
@@ -260,6 +263,8 @@ fn panel(s: State, mut v: ui.View<Msg>, p: Palette, seen: Seen) {
                 tool(mut v, p, "Удалить столбцы", .RemoveCols, seen)
                 tool(mut v, p, "Шире", .Wider, seen)
                 tool(mut v, p, "Уже", .Narrower, seen)
+                tool(mut v, p, "Переименовать лист", .RenameSheet, seen)
+                tool(mut v, p, "Удалить лист", .RemoveSheet, seen)
             }
         }
         _ => {
@@ -268,6 +273,7 @@ fn panel(s: State, mut v: ui.View<Msg>, p: Palette, seen: Seen) {
                 .Replace => "Заменить"
                 .Goto => "Перейти к ячейке"
                 .SaveAs => "Сохранить как"
+                .Rename => "Название листа"
                 _ => "Открыть файл"
             }
             strip(mut v, "ask", bar) { mut v =>
@@ -422,6 +428,22 @@ fn grid(s: State, mut v: ui.View<Msg>, p: Palette, view: Layout, seen: Seen) {
     }
 }
 
+fn tabs(s: State, mut v: ui.View<Msg>, p: Palette, seen: Seen) {
+    let bar = flat(mut v, p.panel, p.ink)
+    // A window of tabs around the shown one keeps it in sight however many there are.
+    let first = if s.book.at >= 8 { s.book.at - 7 } else { 0 }
+    let last = std.num.min(first + 10, s.book.count())
+    v.row("tabs", ui.Box { h: .Fixed(TABS_H), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: bar }) { mut v =>
+        for i in first..last {
+            let look = button_look(mut v, p, i == s.book.at)
+            let name = s.book.name_of(i)
+            v.button_styled("tab$i", name, look, .Sheet { index: i, seen })
+        }
+        tool(mut v, p, "+", .AddSheet, seen)
+        if s.book.count() > 1 { say(mut v, "${s.book.at + 1} из ${s.book.count()}", p.dim) }
+    }
+}
+
 fn wheel_steps(d: f32) -> i64 {
     if d > 0.5 { 1 + (d / 40.0).to_i64() } else if d < -0.5 { -1 + (d / 40.0).to_i64() } else { 0 }
 }
@@ -456,6 +478,7 @@ fn status(s: State, mut v: ui.View<Msg>, p: Palette, seen: Seen) {
         say(mut v, "ExQel — ${s.path}${if s.dirty() { " ●" } else { "" }}", 0xFFFFFF)
         if s.stale { say(mut v, "F9 — пересчитать", 0xFFFFFF) }
         say(mut v, s.note.clone(), 0xFFFFFF)
+        if s.borrowed > 0 { say(mut v, "Часть формул не считается: показаны значения из файла (${s.borrowed})", 0xFFFFFF) }
         v.spacer("push", .Fill, .Hug)
         say(mut v, summary(s), 0xFFFFFF)
         say(mut v, "${s.settings.zoom}%", 0xFFFFFF)

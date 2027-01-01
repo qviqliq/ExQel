@@ -191,16 +191,44 @@ test "options: enter direction, manual calculation, themes and their file" {
     assert Settings.parse("zoom=9999\nnonsense\n").zoom == 200
 }
 
+test "sheets, far columns and references between sheets" {
+    let s = fresh()
+    enter(mut s, "5")
+    let _ = update(mut s, .Do { cmd: .AddSheet, seen: SCREEN })
+    assert s.book.count() == 2 && s.book.at == 1 && s.book.sheet.raw(0, 0) == ""
+    enter(mut s, "=Лист1!A1*2")
+    assert shown(s, 0, 0) == "10"
+    enter(mut s, "=SUM(Лист1!A1:A3)+1")
+    assert shown(s, 1, 0) == "6"
+    let _ = chord(mut s, .PageUp, true, false)
+    assert s.book.at == 0 && shown(s, 0, 0) == "5"
+    goto(mut s, 999_999, 16_383)
+    enter(mut s, "край")
+    assert cell_name(999_999, 16_383) == "XFD1000000" && s.book.sheet.raw(999_999, 16_383) == "край"
+    goto(mut s, 0, 27)
+    enter(mut s, "=AB1+A1")
+    assert shown(s, 0, 27) == "#ЦИКЛ!" || shown(s, 0, 27) == "5"
+    let _ = ctrl(mut s, 'z')
+    assert s.book.sheet.raw(0, 27) == ""
+    let _ = ctrl(mut s, 'a')
+    let _ = ctrl(mut s, 'b')
+    assert s.book.sheet.style(0, 0) & BOLD != 0
+    let back = from_native(to_native(s.book)) ?? Book.new()
+    assert back.count() == 2 && back.name_of(1) == "Лист2"
+}
+
 test "a workbook keeps styles and widths, csv keeps formulas" {
     let b = Book.new()
     b.sheet.set(0, 0, "a,\"b\"")
     b.sheet.set(3, 2, "=1+1")
     b.sheet.set_style(3, 2, BOLD | with_field(0, FILL, 2))
     b.widths[1] = 200
-    let back = decode(encode(b, "x.exqel"), "x.exqel") ?? Book.new()
+    let saved = encode(b, "x.exqel") ?? []
+    let back = decode(saved.view_of(), "x.exqel") ?? Book.new()
     assert back.sheet.raw(0, 0) == "a,\"b\"" && back.sheet.style(3, 2) == b.sheet.style(3, 2)
     assert back.widths[1] == 200
-    let plain = decode(encode(b, "x.CSV"), "x.CSV") ?? Book.new()
+    let table = encode(b, "x.CSV") ?? []
+    let plain = decode(table.view_of(), "x.CSV") ?? Book.new()
     assert plain.sheet.raw(3, 2) == "=1+1" && plain.sheet.style(3, 2) == 0
 }
 

@@ -4,6 +4,8 @@ const MAX_NESTING: u64 = 60
 
 struct Parser {
     src: str
+    /// The sheet the formula stands on.
+    tab: u64 = 0
     at: u64 = 1
     nesting: u64 = 0
     broken: bool = false
@@ -26,9 +28,9 @@ fn Parser.eat(mut p: Parser, ch: u8) -> bool {
 }
 
 /// Evaluates a formula, which starts with `=`.
-pub fn evaluate(mut k: Calc, s: Sheet, raw: str) -> Value {
-    let p = Parser { src: raw.clone() }
-    let out = comparison(mut p, mut k, s)
+pub fn evaluate(mut k: Calc, b: Book, tab: u64, raw: str) -> Value {
+    let p = Parser { src: raw.clone(), tab }
+    let out = comparison(mut p, mut k, b)
     p.skip()
     if p.broken || p.at < p.src.len() { return .Err(.Syntax) }
     match move out {
@@ -63,7 +65,7 @@ fn arithmetic(op: u8, a: Value, b: Value) -> Value {
 
 fn truth(b: bool) -> Value { .Num(if b { 1.0 } else { 0.0 }) }
 
-fn comparison(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
+fn comparison(mut p: Parser, mut k: Calc, b: Book) -> Value {
     p.nesting += 1
     if p.nesting > MAX_NESTING {
         p.broken = true
@@ -71,13 +73,13 @@ fn comparison(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
         return .Empty
     }
     defer p.nesting -= 1
-    let left = joined(mut p, mut k, s)
+    let left = joined(mut p, mut k, b)
     p.skip()
     let less = p.eat('<')
     let more = p.eat('>')
     let same = p.eat('=')
     if !less && !more && !same { return move left }
-    let right = joined(mut p, mut k, s)
+    let right = joined(mut p, mut k, b)
     if left is .Err(f) { return .Err(f) }
     if right is .Err(f) { return .Err(f) }
     // -1, 0 or 1: numbers by value, anything with text by its shown form.
@@ -97,56 +99,56 @@ fn text_before(a: str, b: str) -> bool {
     a.len() < b.len()
 }
 
-fn joined(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
-    let v = sum(mut p, mut k, s)
+fn joined(mut p: Parser, mut k: Calc, b: Book) -> Value {
+    let v = sum(mut p, mut k, b)
     while p.eat('&') {
-        let w = sum(mut p, mut k, s)
+        let w = sum(mut p, mut k, b)
         v = if v is .Err(f) { .Err(f) } else if w is .Err(f) { .Err(f) } else { .Text("${v.show()}${w.show()}") }
     }
     move v
 }
 
-fn sum(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
-    let v = term(mut p, mut k, s)
+fn sum(mut p: Parser, mut k: Calc, b: Book) -> Value {
+    let v = term(mut p, mut k, b)
     loop {
         p.skip()
         let op = p.peek()
         if op != '+' && op != '-' { break }
         p.at += 1
-        let w = term(mut p, mut k, s)
+        let w = term(mut p, mut k, b)
         v = arithmetic(op, v, w)
     }
     move v
 }
 
-fn term(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
-    let v = power(mut p, mut k, s)
+fn term(mut p: Parser, mut k: Calc, b: Book) -> Value {
+    let v = power(mut p, mut k, b)
     loop {
         p.skip()
         let op = p.peek()
         if op != '*' && op != '/' { break }
         p.at += 1
-        let w = power(mut p, mut k, s)
+        let w = power(mut p, mut k, b)
         v = arithmetic(op, v, w)
     }
     move v
 }
 
-fn power(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
-    let v = signed(mut p, mut k, s)
+fn power(mut p: Parser, mut k: Calc, b: Book) -> Value {
+    let v = signed(mut p, mut k, b)
     while p.eat('^') {
-        let w = signed(mut p, mut k, s)
+        let w = signed(mut p, mut k, b)
         v = arithmetic('^', v, w)
     }
     move v
 }
 
-fn signed(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
+fn signed(mut p: Parser, mut k: Calc, b: Book) -> Value {
     let negative = false
     loop {
         if p.eat('-') { negative = !negative } else if !p.eat('+') { break }
     }
-    let v = primary(mut p, mut k, s)
+    let v = primary(mut p, mut k, b)
     while p.eat('%') { v = arithmetic('/', v, .Num(100.0)) }
     if negative { arithmetic('-', .Num(0.0), v) } else { move v }
 }
@@ -156,17 +158,17 @@ fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 /// A letter of a name: ASCII or any byte of a non-ASCII character, so `СУММ` reads as one word.
 fn is_letter(b: u8) -> bool { (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b >= 128 }
 
-fn primary(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
+fn primary(mut p: Parser, mut k: Calc, b: Book) -> Value {
     p.skip()
-    let b = p.peek()
-    if b == '(' {
+    let ch = p.peek()
+    if ch == '(' {
         p.at += 1
-        let v = comparison(mut p, mut k, s)
+        let v = comparison(mut p, mut k, b)
         if !p.eat(')') { p.broken = true }
         return move v
     }
-    if b == '"' { return quoted(mut p) }
-    if is_digit(b) || b == '.' {
+    if ch == '"' { return quoted(mut p) }
+    if is_digit(ch) || ch == '.' {
         let from = p.at
         while is_digit(p.peek()) || p.peek() == '.' { p.at += 1 }
         let parsed = (try std.num.parse_f64(p.src[from..p.at])).ok()
@@ -174,25 +176,68 @@ fn primary(mut p: Parser, mut k: Calc, s: Sheet) -> Value {
         p.broken = true
         return .Empty
     }
-    if b == '#' {
+    if ch == '#' {
         // A reference that a paste pushed off the sheet.
         while p.at < p.src.len() && p.peek() != '!' { p.at += 1 }
         p.at += 1
         return .Err(.Ref)
     }
-    if is_letter(b) || b == '$' {
-        if read_ref(mut p) is .Some(at) { return k.value(s, at.0, at.1) }
+    if is_letter(ch) || ch == '$' || ch == '\'' {
+        match sheet_prefix(mut p, b) {
+            .Other(tab) => {
+                return match read_ref(mut p) {
+                    .Some(at) => k.value(b, tab, at.0, at.1)
+                    .None => {
+                        p.broken = true
+                        .Empty
+                    }
+                }
+            }
+            .Unknown => {
+                let _ = read_ref(mut p)
+                return .Err(.Ref)
+            }
+            .Same => {}
+        }
+        if read_ref(mut p) is .Some(at) { return k.value(b, p.tab, at.0, at.1) }
         let from = p.at
-        while is_letter(p.peek()) || is_digit(p.peek()) { p.at += 1 }
+        while is_letter(p.peek()) || is_digit(p.peek()) || p.peek() == '.' || p.peek() == '_' { p.at += 1 }
         let name = upper(p.src[from..p.at])
         if !p.eat('(') {
             p.broken = p.at == from
             return .Err(.Name)
         }
-        return call(mut p, mut k, s, name)
+        return call(mut p, mut k, b, name)
     }
     p.broken = true
     .Empty
+}
+
+enum Prefix { Same, Other(u64), Unknown }
+
+/// Reads `Лист2!` or `'Мой лист'!` when it comes next.
+fn sheet_prefix(mut p: Parser, b: Book) -> Prefix {
+    let from = p.at
+    let name = ""
+    if p.peek() == '\'' {
+        p.at += 1
+        let start = p.at
+        while p.at < p.src.len() && p.peek() != '\'' { p.at += 1 }
+        name = p.src[start..p.at].clone()
+        p.at += 1
+    } else {
+        while is_letter(p.peek()) || is_digit(p.peek()) || p.peek() == '_' || p.peek() == '.' { p.at += 1 }
+        name = p.src[from..p.at].clone()
+    }
+    if p.peek() != '!' {
+        p.at = from
+        return .Same
+    }
+    p.at += 1
+    match b.find(name) {
+        .Some(tab) => .Other(tab)
+        .None => .Unknown
+    }
 }
 
 fn quoted(mut p: Parser) -> Value {
@@ -213,29 +258,40 @@ fn read_ref(mut p: Parser) -> Option<(u64, u64)> {
     p.skip()
     let at = p.at
     let _ = p.eat('$')
-    let letter = p.peek()
-    let c: u64 = if letter >= 'A' && letter <= 'Z' {
-        (letter - 'A').to_u64()
-    } else if letter >= 'a' && letter <= 'z' {
-        (letter - 'a').to_u64()
-    } else {
+    let c: u64 = 0
+    let letters: u64 = 0
+    loop {
+        let letter = p.peek()
+        let v: u64 = if letter >= 'A' && letter <= 'Z' {
+            (letter - 'A').to_u64()
+        } else if letter >= 'a' && letter <= 'z' {
+            (letter - 'a').to_u64()
+        } else {
+            break
+        }
+        c = c * 26 + v + 1
+        letters += 1
+        p.at += 1
+        if letters > 3 { break }
+    }
+    if letters == 0 || letters > 3 || c > COLS {
         p.at = at
         return .None
     }
-    p.at += 1
     let _ = p.eat('$')
     let row: u64 = 0
     let digits: u64 = 0
-    while is_digit(p.peek()) && digits < 5 {
+    while is_digit(p.peek()) && digits < 7 {
         row = row * 10 + (p.peek() - '0').to_u64()
         digits += 1
         p.at += 1
     }
-    if digits == 0 || row == 0 || row > ROWS || is_letter(p.peek()) || is_digit(p.peek()) {
+    // `LOG10(` is a function and `AB1!` a sheet, not cells.
+    if digits == 0 || row == 0 || row > ROWS || is_letter(p.peek()) || is_digit(p.peek()) || p.peek() == '(' || p.peek() == '!' {
         p.at = at
         return .None
     }
-    .Some((row - 1, c))
+    .Some((row - 1, c - 1))
 }
 
 /// Upper-cases Latin and Russian letters.
@@ -264,30 +320,32 @@ struct Args {
     ranged: Vec<bool>
 }
 
-fn arguments(mut p: Parser, mut k: Calc, s: Sheet) -> Args {
+fn arguments(mut p: Parser, mut k: Calc, b: Book) -> Args {
     let a = Args { values: [], starts: [], ranged: [] }
     if p.eat(')') { return move a }
     loop {
         a.starts.push(a.values.len())
+        p.skip()
         let before = p.at
         let is_range = false
-        if read_ref(mut p) is .Some(first) {
-            if p.eat(':') {
-                if read_ref(mut p) is .Some(last) {
-                    is_range = true
-                    for r in std.num.min(first.0, last.0)..=std.num.max(first.0, last.0) {
-                        for c in std.num.min(first.1, last.1)..=std.num.max(first.1, last.1) {
-                            a.values.push(k.value(s, r, c))
-                        }
-                    }
+        let prefix = sheet_prefix(mut p, b)
+        let tab = if prefix is .Other(other) { other } else { p.tab }
+        if read_ref(mut p) is .Some(first) && p.eat(':') {
+            if read_ref(mut p) is .Some(last) {
+                is_range = true
+                if prefix is .Unknown {
+                    a.values.push(.Err(.Ref))
                 } else {
-                    p.broken = true
+                    range_values(mut a, mut k, b, tab, (std.num.min(first.0, last.0), std.num.min(first.1, last.1)), (std.num.max(first.0, last.0), std.num.max(first.1, last.1)))
                 }
             } else {
-                p.at = before
+                p.broken = true
             }
         }
-        if !is_range { a.values.push(comparison(mut p, mut k, s)) }
+        if !is_range {
+            p.at = before
+            a.values.push(comparison(mut p, mut k, b))
+        }
         a.ranged.push(is_range)
         if p.eat(';') || p.eat(',') { continue }
         if !p.eat(')') { p.broken = true }
@@ -296,8 +354,33 @@ fn arguments(mut p: Parser, mut k: Calc, s: Sheet) -> Args {
     move a
 }
 
-fn call(mut p: Parser, mut k: Calc, s: Sheet, name: str) -> Value {
-    let a = arguments(mut p, mut k, s)
+const DENSE_LIMIT: u64 = 100_000
+
+/// The values of a block. A huge block is read through its filled cells only.
+fn range_values(mut a: Args, mut k: Calc, b: Book, tab: u64, from: (u64, u64), to: (u64, u64)) {
+    if (to.0 - from.0 + 1) * (to.1 - from.1 + 1) <= DENSE_LIMIT {
+        for r in from.0..=to.0 {
+            for c in from.1..=to.1 { a.values.push(k.value(b, tab, r, c)) }
+        }
+        return
+    }
+    let ids: Vec<u64> = []
+    if tab == b.at {
+        for id in b.sheet.cells.keys_view() { ids.push(id) }
+    } else {
+        let i = if tab < b.at { tab } else { tab - 1 }
+        for id in b.rest[i].sheet.cells.keys_view() { ids.push(id) }
+    }
+    ids.sort()
+    for id in ids {
+        let r = id / COLS
+        let c = id % COLS
+        if r >= from.0 && r <= to.0 && c >= from.1 && c <= to.1 { a.values.push(k.value(b, tab, r, c)) }
+    }
+}
+
+fn call(mut p: Parser, mut k: Calc, b: Book, name: str) -> Value {
+    let a = arguments(mut p, mut k, b)
     if p.broken { return .Empty }
     let count = a.starts.len()
     if name == "IF" || name == "ЕСЛИ" {
@@ -367,7 +450,7 @@ pub fn shift_formula(raw: str, dr: i64, dc: i64) -> str {
     let quoting = false
     while i < n {
         let b = raw.byte(i)
-        if b == '"' { quoting = !quoting }
+        if b == '"' || b == '\'' { quoting = !quoting }
         if quoting || !(is_letter(b) || b == '$') {
             out.push_byte(b)
             i += 1
@@ -375,6 +458,11 @@ pub fn shift_formula(raw: str, dr: i64, dc: i64) -> str {
         }
         let j = i
         while j < n && (is_letter(raw.byte(j)) || is_digit(raw.byte(j)) || raw.byte(j) == '$') { j += 1 }
+        if (j < n && raw.byte(j) == '!') || (i > 0 && raw.byte(i - 1) == '!') {
+            out.push_str(raw[i..j])
+            i = j
+            continue
+        }
         shift_word(mut out, raw[i..j], dr, dc)
         i = j
     }
@@ -415,7 +503,7 @@ pub fn adjust_formula(raw: str, rows: bool, at: u64, count: i64) -> str {
     let quoting = false
     while i < n {
         let b = raw.byte(i)
-        if b == '"' { quoting = !quoting }
+        if b == '"' || b == '\'' { quoting = !quoting }
         if quoting || !(is_letter(b) || b == '$') {
             out.push_byte(b)
             i += 1
@@ -423,6 +511,11 @@ pub fn adjust_formula(raw: str, rows: bool, at: u64, count: i64) -> str {
         }
         let j = i
         while j < n && (is_letter(raw.byte(j)) || is_digit(raw.byte(j)) || raw.byte(j) == '$') { j += 1 }
+        if (j < n && raw.byte(j) == '!') || (i > 0 && raw.byte(i - 1) == '!') {
+            out.push_str(raw[i..j])
+            i = j
+            continue
+        }
         let starts_range = j < n && raw.byte(j) == ':'
         let ends_range = i > 0 && raw.byte(i - 1) == ':'
         adjust_word(mut out, raw[i..j], rows, at, count, starts_range, ends_range)

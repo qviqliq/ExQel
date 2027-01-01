@@ -64,6 +64,11 @@ pub enum Cmd {
     CopyAbove
     CycleRef
     Recalc
+    NextSheet
+    PrevSheet
+    AddSheet
+    RemoveSheet
+    RenameSheet
 }
 
 @derive(Copy, Eq)
@@ -76,6 +81,8 @@ pub enum Msg {
     Do { cmd: Cmd, seen: Seen }
     Set { what: Option_, seen: Seen }
     Field { other: bool, seen: Seen }
+    /// A click on a sheet tab.
+    Sheet { index: u64, seen: Seen }
 }
 
 /// Work that needs the outside world; `handle` does it.
@@ -118,6 +125,32 @@ fn State.used_selection(s: State) -> (u64, u64, u64, u64) {
         last_c = std.num.max(last_c, id % COLS)
     }
     (t, l, std.num.min(b, last_r), std.num.min(rt, last_c))
+}
+
+const MANY: u64 = 200_000
+
+/// The cells an edit of the selection touches, as `(row, column)`. A huge selection is cut to the
+/// used part of the sheet, and if that is still huge, to the cells that hold something.
+fn State.targets(s: State) -> Vec<(u64, u64)> {
+    let (t, l, b, rt) = s.selection()
+    if (b - t + 1) * (rt - l + 1) > MANY {
+        let (ut, ul, ub, ur) = s.used_selection()
+        b = ub
+        rt = ur
+    }
+    let out: Vec<(u64, u64)> = []
+    if (b - t + 1) * (rt - l + 1) <= MANY {
+        for r in t..=b {
+            for c in l..=rt { out.push((r, c)) }
+        }
+    } else {
+        for id in s.book.sheet.ids() {
+            let r = id / COLS
+            let c = id % COLS
+            if r >= t && r <= b && c >= l && c <= rt { out.push((r, c)) }
+        }
+    }
+    move out
 }
 
 fn State.select(mut s: State, r: u64, c: u64, extend: bool, seen: Seen) {
@@ -229,15 +262,16 @@ fn State.enter(mut s: State, back: bool, seen: Seen) {
 }
 
 fn State.clear_selection(mut s: State) {
-    let (t, l, b, rt) = s.used_selection()
-    for r in t..=b {
-        for c in l..=rt { s.put_text(r, c, "") }
-    }
+    for (r, c) in s.targets() { s.put_text(r, c, "") }
     s.seal()
 }
 
 fn State.take_copy(mut s: State, cut: bool) {
     let (t, l, b, rt) = s.used_selection()
+    if (b - t + 1) * (rt - l + 1) > MANY {
+        s.note = "Слишком большой блок для копирования"
+        return
+    }
     s.clip.clear()
     s.clip_styles.clear()
     let text = ""
@@ -318,14 +352,12 @@ fn State.fill(mut s: State, down: bool) {
     // With a single line selected, Ctrl+D and Ctrl+R copy the neighbour, as in Excel.
     let first_r = if down && t == b && t > 0 { t - 1 } else { t }
     let first_c = if !down && l == rt && l > 0 { l - 1 } else { l }
-    for r in t..=b {
-        for c in l..=rt {
-            let from_r = if down { first_r } else { r }
-            let from_c = if down { c } else { first_c }
-            let raw = s.book.sheet.raw(from_r, from_c)
-            let style = s.book.sheet.style(from_r, from_c)
-            s.put(r, c, shift_formula(raw, r.to_i64() - from_r.to_i64(), c.to_i64() - from_c.to_i64()), style)
-        }
+    for (r, c) in s.targets() {
+        let from_r = if down { first_r } else { r }
+        let from_c = if down { c } else { first_c }
+        let raw = s.book.sheet.raw(from_r, from_c)
+        let style = s.book.sheet.style(from_r, from_c)
+        s.put(r, c, shift_formula(raw, r.to_i64() - from_r.to_i64(), c.to_i64() - from_c.to_i64()), style)
     }
     s.seal()
 }
@@ -335,48 +367,36 @@ fn State.fill_selection(mut s: State) {
     if !s.editing { return }
     s.editing = false
     let text = std.mem.replace(mut s.draft, "")
-    let (t, l, b, rt) = s.selection()
-    for r in t..=b {
-        for c in l..=rt {
-            s.put_text(r, c, shift_formula(text, r.to_i64() - s.r.to_i64(), c.to_i64() - s.c.to_i64()))
-        }
+    for (r, c) in s.targets() {
+        s.put_text(r, c, shift_formula(text, r.to_i64() - s.r.to_i64(), c.to_i64() - s.c.to_i64()))
     }
     s.seal()
 }
 
 /// Sets one field of the style of every selected cell.
 fn State.restyle(mut s: State, at: u32, value: u32) {
-    let (t, l, b, rt) = s.selection()
-    for r in t..=b {
-        for c in l..=rt {
-            let style = with_field(s.book.sheet.style(r, c), at, value)
-            s.put(r, c, s.book.sheet.raw(r, c), style)
-        }
+    for (r, c) in s.targets() {
+        let style = with_field(s.book.sheet.style(r, c), at, value)
+        s.put(r, c, s.book.sheet.raw(r, c), style)
     }
     s.seal()
 }
 
 fn State.toggle_style(mut s: State, bit: u32) {
     let on = s.book.sheet.style(s.r, s.c) & bit == 0
-    let (t, l, b, rt) = s.selection()
-    for r in t..=b {
-        for c in l..=rt {
-            let style = s.book.sheet.style(r, c)
-            let next = if on { style | bit } else { style & (0xFFFFFFFF ^ bit) }
-            s.put(r, c, s.book.sheet.raw(r, c), next)
-        }
+    for (r, c) in s.targets() {
+        let style = s.book.sheet.style(r, c)
+        let next = if on { style | bit } else { style & (0xFFFFFFFF ^ bit) }
+        s.put(r, c, s.book.sheet.raw(r, c), next)
     }
     s.seal()
 }
 
 fn State.number_format(mut s: State, format: u32) {
-    let (t, l, b, rt) = s.selection()
     let places: u32 = if format == F_GENERAL { 0 } else { 2 }
-    for r in t..=b {
-        for c in l..=rt {
-            let style = with_field(with_field(s.book.sheet.style(r, c), FORMAT, format), DECIMALS, places)
-            s.put(r, c, s.book.sheet.raw(r, c), style)
-        }
+    for (r, c) in s.targets() {
+        let style = with_field(with_field(s.book.sheet.style(r, c), FORMAT, format), DECIMALS, places)
+        s.put(r, c, s.book.sheet.raw(r, c), style)
     }
     s.seal()
 }
@@ -391,14 +411,11 @@ fn State.decimals(mut s: State, by: i64) {
 /// Inserts (`count > 0`) or deletes whole rows or columns and renumbers every formula.
 fn State.reshape(mut s: State, rows: bool, at: u64, count: i64) {
     let cells: Vec<(u64, u64, str, u32)> = []
-    for r in 0..ROWS {
-        for c in 0..COLS {
-            let raw = s.book.sheet.raw(r, c)
-            let style = s.book.sheet.style(r, c)
-            if raw.is_empty() && style == 0 { continue }
-            cells.push((r, c, move raw, style))
-            s.put(r, c, "", 0)
-        }
+    for id in s.book.sheet.ids() {
+        let r = id / COLS
+        let c = id % COLS
+        cells.push((r, c, s.book.sheet.raw(r, c), s.book.sheet.style(r, c)))
+        s.put(r, c, "", 0)
     }
     for cell in cells {
         let line = if rows { cell.0 } else { cell.1 }
@@ -424,6 +441,10 @@ fn State.insert_lines(mut s: State, rows: bool, remove: bool) {
 /// Sorts the selected rows by the active column: numbers, then text, empty cells last.
 fn State.sort(mut s: State, descending: bool) {
     let (t, l, b, rt) = s.used_selection()
+    if (b - t + 1) * (rt - l + 1) > MANY {
+        s.note = "Слишком большой блок для сортировки"
+        return
+    }
     if t >= b {
         s.note = "Выделите строки для сортировки"
         return
@@ -439,7 +460,11 @@ fn State.sort(mut s: State, descending: bool) {
         }
         order.push(move item)
     }
-    // Insertion sort: stable, and a sheet has at most 200 rows.
+    if order.len() > 5000 {
+        s.note = "Сортировка: не больше 5000 строк за раз"
+        return
+    }
+    // Insertion sort: stable.
     for i in 1..order.len() {
         let j = i
         while j > 0 && after(order[j - 1], order[j], descending) {
@@ -516,10 +541,12 @@ fn State.stamp(mut s: State, text: str) {
 fn State.find_next(mut s: State, seen: Seen) -> bool {
     if s.query.is_empty() { return false }
     let needle = upper(s.query)
-    let total = ROWS * COLS
+    let ids = s.book.sheet.ids()
     let start = cell_id(s.r, s.c)
-    for step in 1..=total {
-        let id = (start + step) % total
+    let first: u64 = 0
+    while first < ids.len() && ids[first] <= start { first += 1 }
+    for step in 0..ids.len() {
+        let id = ids[(first + step) % ids.len()]
         if !s.book.sheet.cells.contains(id) { continue }
         let raw = s.book.sheet.raw(id / COLS, id % COLS)
         let hit = upper(raw).contains(needle) || match s.shown.get_view(id) {
@@ -537,16 +564,85 @@ fn State.find_next(mut s: State, seen: Seen) -> bool {
 fn State.replace_all(mut s: State) {
     if s.query.is_empty() { return }
     let n: u64 = 0
-    for r in 0..ROWS {
-        for c in 0..COLS {
-            let raw = s.book.sheet.raw(r, c)
-            if !raw.contains(s.query) { continue }
-            s.put_text(r, c, raw.replace(s.query, s.other))
-            n += 1
-        }
+    for id in s.book.sheet.ids() {
+        let r = id / COLS
+        let c = id % COLS
+        let raw = s.book.sheet.raw(r, c)
+        if !raw.contains(s.query) { continue }
+        s.put_text(r, c, raw.replace(s.query, s.other))
+        n += 1
     }
     s.seal()
     s.note = "Заменено ячеек: $n"
+}
+
+/// Sheets added, removed or renamed: the undo history speaks of sheet numbers, so it starts anew.
+fn State.sheets_changed(mut s: State) {
+    s.undo.clear()
+    s.redo.clear()
+    s.batch.clear()
+    s.rev += 1
+    s.recalc()
+}
+
+fn State.add_sheet(mut s: State) {
+    let n = s.book.count() + 1
+    while s.book.find("Лист$n") is .Some(_) { n += 1 }
+    let tabs = s.book.take_tabs()
+    tabs.push(Tab.new("Лист$n"))
+    let last = tabs.len() - 1
+    s.book.set_tabs(move tabs, last)
+    s.r = 0
+    s.c = 0
+    s.ar = 0
+    s.ac = 0
+    s.top = 0
+    s.left = 0
+    s.sheets_changed()
+}
+
+fn State.remove_sheet(mut s: State) {
+    if s.book.count() == 1 {
+        s.note = "Это единственный лист"
+        return
+    }
+    if s.armed != .Some(.RemoveSheet) {
+        s.armed = .Some(.RemoveSheet)
+        s.note = "Лист удаляется без отмены. Повторите команду для подтверждения"
+        return
+    }
+    s.armed = .None
+    let gone = s.book.at
+    let tabs: Vec<Tab> = []
+    let i: u64 = 0
+    let old = s.book.take_tabs()
+    while i < old.len() {
+        if i != gone { tabs.push(Tab { name: old[i].name.clone(), sheet: old[i].sheet.clone(), widths: old[i].widths.clone() }) }
+        i += 1
+    }
+    s.book.set_tabs(move tabs, gone)
+    s.r = 0
+    s.c = 0
+    s.ar = 0
+    s.ac = 0
+    s.top = 0
+    s.left = 0
+    s.sheets_changed()
+}
+
+fn State.rename_sheet(mut s: State) {
+    let name = s.query.trim().clone()
+    if name.is_empty() || name.contains("!") || name.contains("'") || name.contains("/") || name.contains("[") || name.contains("]") {
+        s.note = "Такое название листа не подходит"
+        return
+    }
+    if s.book.find(name) is .Some(other) && other != s.book.at {
+        s.note = "Лист с таким названием уже есть"
+        return
+    }
+    s.book.name = move name
+    s.panel = .Closed
+    s.sheets_changed()
 }
 
 fn State.open_panel(mut s: State, panel: Panel) {
@@ -554,6 +650,7 @@ fn State.open_panel(mut s: State, panel: Panel) {
     s.panel = panel
     s.on_other = false
     if panel == .Goto || panel == .SaveAs || panel == .OpenPath { s.query = "" }
+    if panel == .Rename { s.query = s.book.name.clone() }
 }
 
 /// Enter inside a panel.
@@ -563,6 +660,7 @@ fn State.submit(mut s: State, seen: Seen) -> Effect {
             if !s.find_next(seen) { s.note = "Не найдено" }
         }
         .Replace => s.replace_all()
+        .Rename => s.rename_sheet()
         .Goto => {
             let word = upper(s.query.trim())
             let p = Parser { src: word.clone(), at: 0 }
@@ -599,7 +697,7 @@ fn State.confirmed(mut s: State, cmd: Cmd) -> bool {
 }
 
 fn command(mut s: State, cmd: Cmd, seen: Seen) -> Effect {
-    if cmd != .New && cmd != .Open { s.armed = .None }
+    if cmd != .New && cmd != .Open && cmd != .RemoveSheet { s.armed = .None }
     // Commands that work on the cells first take in what is being typed.
     match cmd {
         .Edit | .Delete | .Backspace | .Escape | .Enter | .EnterBack | .FillSelection
@@ -607,7 +705,14 @@ fn command(mut s: State, cmd: Cmd, seen: Seen) -> Effect {
         _ => s.commit()
     }
     match cmd {
-        .Save => return .Save
+        .Save => {
+            // Writing over another program's file would lose what ExQel did not read.
+            if s.foreign {
+                s.note = "Файл другой программы: сохраните под новым именем, чтобы не потерять оригинал"
+                return .AskSaveAs
+            }
+            return .Save
+        }
         .SaveAs => return .AskSaveAs
         .Open => {
             if s.confirmed(cmd) { return .AskOpen }
@@ -761,6 +866,11 @@ fn command(mut s: State, cmd: Cmd, seen: Seen) -> Effect {
             }
         }
         .Recalc => s.recalc()
+        .NextSheet => s.show_sheet((s.book.at + 1) % s.book.count())
+        .PrevSheet => s.show_sheet((s.book.at + s.book.count() - 1) % s.book.count())
+        .AddSheet => s.add_sheet()
+        .RemoveSheet => s.remove_sheet()
+        .RenameSheet => s.open_panel(.Rename)
     }
     .Nothing
 }
@@ -830,6 +940,10 @@ pub fn update(mut s: State, msg: Msg) -> Effect {
             return .SaveSettings
         }
         .Field { other, .. } => s.on_other = other
+        .Sheet { index, .. } => {
+            s.commit()
+            s.show_sheet(index)
+        }
     }
     .Nothing
 }
