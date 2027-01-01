@@ -1,0 +1,450 @@
+namespace exqel
+
+// Markup formats: SpreadsheetML 2003 (.xml), web pages (.htm .html) and web archives (.mht .mhtml).
+
+fn style_css(style: u32) -> str {
+    let css = ""
+    if style & BOLD != 0 { css.push("font-weight:bold;") }
+    if style & (UNDERLINE | STRIKE) != 0 {
+        let lines = if style & UNDERLINE != 0 { "underline" } else { "" }
+        if style & STRIKE != 0 { lines.push(" line-through") }
+        css.push("text-decoration:$lines;")
+    }
+    let side = match field(style, ALIGN) { 1 => "left", 2 => "center", 3 => "right", _ => "" }
+    if !side.is_empty() { css.push("text-align:$side;") }
+    if field(style, INK) > 0 { css.push("color:#${hex6(export_color(field(style, INK), true))};") }
+    if field(style, FILL) > 0 { css.push("background:#${hex6(export_color(field(style, FILL), false))};") }
+    move css
+}
+
+/// A page with one table per sheet. `x:fmla` and `x:num` are Excel's own attributes.
+pub fn write_html(b: Book) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<!DOCTYPE html>\n<html xmlns:x=\"urn:schemas-microsoft-com:office:excel\">\n<head><meta charset=\"utf-8\"><style>table{border-collapse:collapse;font-family:Calibri,sans-serif}td{border:1px solid #ccc;padding:2px 6px;white-space:pre}</style></head>\n<body>\n")
+    let k = Calc.new()
+    for i in tab_indices(b) {
+        let ids = ids_of(b, i)
+        let (rows, cols) = used_of(ids)
+        let name = escaped(b.name_of(i))
+        if b.count() > 1 { out.push_str("<h3>$name</h3>\n") }
+        out.push_str("<table data-sheet=\"$name\">\n")
+        for c in 0..cols { out.push_str("<col width=\"${width_in(b, i, c)}\">\n") }
+        for r in 0..rows {
+            out.push_str("<tr>")
+            for c in 0..cols {
+                let cell = cell_out(b, mut k, i, r, c)
+                let attrs = ""
+                let css = style_css(cell.style)
+                if cell.number is .Some(x) {
+                    attrs.push(" x:num=\"$x\"")
+                    if field(cell.style, ALIGN) == 0 { css.push("text-align:right;") }
+                }
+                if !css.is_empty() { attrs.push(" style=\"$css\"") }
+                let code = code_of_style(cell.style)
+                if !code.is_empty() { attrs.push(" data-format=\"${escaped(code)}\"") }
+                // Text that looks like something else stays text.
+                if cell.number.is_none() && !cell.text.is_empty() { attrs.push(" data-text=\"1\"") }
+                if !cell.formula.is_empty() { attrs.push(" x:fmla=\"=${escaped(foreign_formula(cell.formula))}\"") }
+                out.push_str("<td$attrs>${escaped(cell.text)}</td>")
+            }
+            out.push_str("</tr>\n")
+        }
+        out.push_str("</table>\n")
+    }
+    out.push_str("</body>\n</html>\n")
+    text_of(out.view_of()) ?? ""
+}
+
+/// The value of one CSS property in a `style` attribute.
+fn css_value(style: str, name: str) -> str {
+    for rule in style.split(";") {
+        let parts: Vec<str> = []
+        for p in rule.split(":") { parts.push(p.trim().clone()) }
+        if parts.len() == 2 && upper(parts[0]) == upper(name) { return parts[1].clone() }
+    }
+    ""
+}
+
+fn css_color(value: str, ink: bool) -> u32 {
+    if value.starts_with("#") && parse_hex(value) is .Some(v) { return nearest_color(v, ink) }
+    0
+}
+
+fn html_style(tag: str, css: str, code: str) -> u32 {
+    let style: u32 = 0
+    if css_value(css, "font-weight") == "bold" || css_value(css, "font-weight") == "700" || tag == "th" { style |= BOLD }
+    let lines = css_value(css, "text-decoration")
+    if lines.contains("underline") { style |= UNDERLINE }
+    if lines.contains("line-through") { style |= STRIKE }
+    let side = css_value(css, "text-align")
+    style = with_field(style, ALIGN, if side == "left" { 1 } else if side == "center" { 2 } else if side == "right" { 3 } else { 0 })
+    style = with_field(style, INK, css_color(css_value(css, "color"), true))
+    style = with_field(style, FILL, css_color(css_value(css, "background"), false))
+    if style & (0xF << FILL) == 0 { style = with_field(style, FILL, css_color(css_value(css, "background-color"), false)) }
+    if !code.is_empty() {
+        let (format, places) = format_from_code(code)
+        style = with_field(with_field(style, FORMAT, format), DECIMALS, places)
+    }
+    style
+}
+
+/// The ids below `root` whose tag is one of `tags`, in order, without looking inside a match.
+fn tagged(nodes: [html.Node], root: u64, first: str, second: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let todo: Vec<u64> = []
+    let n = nodes[root].children.len()
+    for i in 0..n { todo.push(nodes[root].children[n - 1 - i]) }
+    while (try todo.pop()).ok() is .Some(id) {
+        if nodes[id].tag == first || nodes[id].tag == second {
+            out.push(id)
+            continue
+        }
+        let m = nodes[id].children.len()
+        for i in 0..m { todo.push(nodes[id].children[m - 1 - i]) }
+    }
+    move out
+}
+
+pub fn read_html(data: [u8]) -> Option<Book> {
+    let text = decode_text(data)
+    let bytes = std.bytes.of_str(text)
+    let tree = match try html.parse(bytes.view_of()) {
+        .Ok(tree) => tree
+        .Err(_) => return .None
+    }
+    let nodes = tree.nodes()
+    let tabs: Vec<Tab> = []
+    for table in tagged(nodes, 0, "table", "table") {
+        let name = tree.attr(table, "data-sheet").map({ move v => v.clone() }) ?? "Лист${tabs.len() + 1}"
+        let tab = Tab.new(move name)
+        let c: u64 = 0
+        for col in tagged(nodes, table, "col", "col") {
+            let width = tree.attr(col, "width").map({ move v => v.clone() }) ?? ""
+            if float_of(width) is .Some(w) && c < COLS { tab.widths[c] = std.num.clamp(w.to_i64(), 24, 4000).to_u32() }
+            c += 1
+        }
+        let r: u64 = 0
+        // Cells taken by a cell above that spans several rows.
+        let taken: Set<u64> = Set.new()
+        for row in tagged(nodes, table, "tr", "tr") {
+            let at: u64 = 0
+            for cell in tagged(nodes, row, "td", "th") {
+                while taken.contains(cell_id(r, at)) { at += 1 }
+                if r >= ROWS || at >= COLS { break }
+                let css = tree.attr(cell, "style").map({ move v => v.clone() }) ?? ""
+                let code = tree.attr(cell, "data-format").map({ move v => v.clone() }) ?? ""
+                let formula = tree.attr(cell, "x:fmla").map({ move v => v.clone() }) ?? ""
+                if formula.starts_with("=") { formula = formula[1..formula.len()].clone() }
+                let number = tree.attr(cell, "x:num").map({ move v => v.clone() }) ?? ""
+                // LibreOffice keeps the exact number in `sdval` and its format in `sdnum`.
+                if number.is_empty() { number = tree.attr(cell, "sdval").map({ move v => v.clone() }) ?? "" }
+                if code.is_empty() {
+                    let told = tree.attr(cell, "sdnum").map({ move v => v.clone() }) ?? ""
+                    let semis: u64 = 0
+                    for i in 0..told.len() {
+                        if told.byte(i) == ';' {
+                            semis += 1
+                            if semis == 2 {
+                                code = told[i + 1..told.len()].clone()
+                                break
+                            }
+                        }
+                    }
+                }
+                let shown = tree.text_content(cell).trim().clone()
+                // `007` without a number attribute is a code, not seven.
+                let is_text = tree.has_attr(cell, "data-text")
+                if number.is_empty() && shown.len() > 1 && shown.byte(0) == '0' && is_digit(shown.byte(1)) { is_text = true }
+                let value = if number.is_empty() { move shown } else { number.clone() }
+                put_read(mut tab, r, at, move formula, value, is_text)
+                tab.sheet.set_style(r, at, html_style(nodes[cell].tag, css, code))
+                let wide = (try std.num.parse_u64(tree.attr(cell, "colspan").map({ move v => v.clone() }) ?? "1")).ok() ?? 1
+                let tall = (try std.num.parse_u64(tree.attr(cell, "rowspan").map({ move v => v.clone() }) ?? "1")).ok() ?? 1
+                for dr in 1..std.num.min(tall, 1000) {
+                    for dc in 0..std.num.min(wide, 256) { let _ = taken.insert(cell_id(r + dr, at + dc)) }
+                }
+                at += std.num.max(1, std.num.min(wide, 256))
+            }
+            r += 1
+        }
+        tabs.push(move tab)
+    }
+    if tabs.is_empty() { return .None }
+    .Some(Book.from_tabs(move tabs))
+}
+
+const BOUNDARY: str = "----=_NextPart_ExQel"
+
+pub fn write_mht(b: Book) -> str {
+    let page = write_html(b)
+    let bytes = std.bytes.of_str(page)
+    let coded = std.enc.base64_str(bytes.view_of(), .Standard)
+    let out = "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"$BOUNDARY\"; type=\"text/html\"\r\n\r\n--$BOUNDARY\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Transfer-Encoding: base64\r\nContent-Location: file:///sheet.htm\r\n\r\n"
+    let i: u64 = 0
+    while i < coded.len() {
+        let end = std.num.min(i + 76, coded.len())
+        out.push(coded[i..end])
+        out.push("\r\n")
+        i = end
+    }
+    out.push("--$BOUNDARY--\r\n")
+    move out
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    .None
+}
+
+fn from_quoted_printable(lines: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for line in lines {
+        let n = line.len()
+        let i: u64 = 0
+        let soft = false
+        while i < n {
+            let b = line.byte(i)
+            if b == '=' {
+                if i + 1 >= n {
+                    soft = true
+                    break
+                }
+                if i + 2 < n && hex_digit(line.byte(i + 1)) is .Some(high) && hex_digit(line.byte(i + 2)) is .Some(low) {
+                    out.push(high * 16 + low)
+                    i += 3
+                    continue
+                }
+            }
+            out.push(b)
+            i += 1
+        }
+        if !soft { out.push('\n') }
+    }
+    move out
+}
+
+pub fn read_mht(data: [u8]) -> Option<Book> {
+    let text = decode_text(data)
+    let lines: Vec<str> = []
+    for line in text.lines() { lines.push(line.clone()) }
+    let i: u64 = 0
+    while i < lines.len() {
+        if !(upper(lines[i]).starts_with("CONTENT-TYPE: TEXT/HTML")) {
+            i += 1
+            continue
+        }
+        let coding = ""
+        while i < lines.len() && !lines[i].is_empty() {
+            let up = upper(lines[i])
+            if up.starts_with("CONTENT-TRANSFER-ENCODING:") { coding = up[26..up.len()].trim().clone() }
+            i += 1
+        }
+        i += 1
+        let body: Vec<str> = []
+        while i < lines.len() && !lines[i].starts_with("--") {
+            body.push(lines[i].clone())
+            i += 1
+        }
+        if coding == "BASE64" {
+            let joined = ""
+            for line in body { joined.push(line.trim()) }
+            let bytes = std.bytes.of_str(joined)
+            return match try std.enc.base64_decode_vec(bytes.view_of(), .Standard) {
+                .Ok(page) => read_html(page.view_of())
+                .Err(_) => .None
+            }
+        }
+        if coding == "QUOTED-PRINTABLE" {
+            let page = from_quoted_printable(body)
+            return read_html(page.view_of())
+        }
+        let plain = std.bytes.Bytes.new()
+        for line in body {
+            plain.push_str(line)
+            plain.push_byte('\n')
+        }
+        return read_html(plain.view_of())
+    }
+    .None
+}
+
+const SS_NS: str = "urn:schemas-microsoft-com:office:spreadsheet"
+
+pub fn write_xml2003(b: Book) -> str {
+    let styles = ""
+    let index: Map<u32, u64> = Map.new()
+    let sheets = std.bytes.Bytes.new()
+    let k = Calc.new()
+    for i in tab_indices(b) {
+        sheets.push_str("<Worksheet ss:Name=\"${escaped(b.name_of(i))}\"><Table>")
+        let ids = ids_of(b, i)
+        let (_, cols) = used_of(ids)
+        for c in 0..cols {
+            let w = width_in(b, i, c)
+            if w != DEFAULT_WIDTH { sheets.push_str("<Column ss:Index=\"${c + 1}\" ss:Width=\"$w\"/>") }
+        }
+        let row: u64 = ROWS
+        for id in ids {
+            let r = id / COLS
+            let c = id % COLS
+            if r != row {
+                if row != ROWS { sheets.push_str("</Row>") }
+                sheets.push_str("<Row ss:Index=\"${r + 1}\">")
+                row = r
+            }
+            let cell = cell_out(b, mut k, i, r, c)
+            let attrs = " ss:Index=\"${c + 1}\""
+            let style = cell.style
+            if style != 0 {
+                if !index.contains(style) {
+                    let n = index.len() + 1
+                    index.insert(style, n)
+                    let font = ""
+                    if style & BOLD != 0 { font.push(" ss:Bold=\"1\"") }
+                    if style & UNDERLINE != 0 { font.push(" ss:Underline=\"Single\"") }
+                    if style & STRIKE != 0 { font.push(" ss:StrikeThrough=\"1\"") }
+                    if field(style, INK) > 0 { font.push(" ss:Color=\"#${hex6(export_color(field(style, INK), true))}\"") }
+                    let body = "<Font$font/>"
+                    if field(style, FILL) > 0 { body.push("<Interior ss:Color=\"#${hex6(export_color(field(style, FILL), false))}\" ss:Pattern=\"Solid\"/>") }
+                    let code = code_of_style(style)
+                    if !code.is_empty() { body.push("<NumberFormat ss:Format=\"${escaped(code)}\"/>") }
+                    let side = match field(style, ALIGN) { 1 => "Left", 2 => "Center", 3 => "Right", _ => "" }
+                    if !side.is_empty() { body.push("<Alignment ss:Horizontal=\"$side\"/>") }
+                    styles.push("<Style ss:ID=\"s$n\">$body</Style>")
+                }
+                attrs.push(" ss:StyleID=\"s${index.get_cloned(style) ?? 0}\"")
+            }
+            if !cell.formula.is_empty() { attrs.push(" ss:Formula=\"=${escaped(to_r1c1(foreign_formula(cell.formula), r, c))}\"") }
+            let data = if cell.number is .Some(x) {
+                "<Data ss:Type=\"Number\">$x</Data>"
+            } else if cell.text.is_empty() {
+                ""
+            } else {
+                "<Data ss:Type=\"String\">${escaped(cell.text)}</Data>"
+            }
+            sheets.push_str("<Cell$attrs>$data</Cell>")
+        }
+        if row != ROWS { sheets.push_str("</Row>") }
+        sheets.push_str("</Table></Worksheet>")
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<?mso-application progid=\"Excel.Sheet\"?>\n<Workbook xmlns=\"$SS_NS\" xmlns:ss=\"$SS_NS\"><Styles>$styles</Styles>${text_of(sheets.view_of()) ?? ""}</Workbook>\n"
+}
+
+pub fn read_xml2003(data: [u8]) -> Option<Book> {
+    let events = xml_events(data)?
+    let styles: Map<str, u32> = Map.new()
+    let style_id = ""
+    let style: u32 = 0
+    let tabs: Vec<Tab> = []
+    let tab = Tab.new("Лист1")
+    let open = false
+    let r: u64 = 0
+    let c: u64 = 0
+    let column: u64 = 0
+    let formula = ""
+    let value = ""
+    let kind = ""
+    let cell_style = ""
+    let reading = false
+    let across: u64 = 0
+    for ev in events {
+        match ev {
+            .Open { name, attrs } => {
+                if name == "Style" {
+                    style_id = attr_of(attrs, "ID") ?? ""
+                    style = 0
+                }
+                if name == "Font" {
+                    if (attr_of(attrs, "Bold") ?? "0") == "1" { style |= BOLD }
+                    if attr_of(attrs, "Underline").is_some() { style |= UNDERLINE }
+                    if (attr_of(attrs, "StrikeThrough") ?? "0") == "1" { style |= STRIKE }
+                    style = with_field(style, INK, css_color(attr_of(attrs, "Color") ?? "", true))
+                }
+                if name == "Interior" { style = with_field(style, FILL, css_color(attr_of(attrs, "Color") ?? "", false)) }
+                if name == "NumberFormat" {
+                    let code = attr_of(attrs, "Format") ?? ""
+                    let (format, places) = if code == "Short Date" {
+                        (F_DATE, 0u32)
+                    } else if code == "Percent" {
+                        (F_PERCENT, 2u32)
+                    } else if code == "Fixed" {
+                        (F_NUMBER, 2u32)
+                    } else if code == "Standard" {
+                        (F_THOUSANDS, 2u32)
+                    } else {
+                        format_from_code(code)
+                    }
+                    style = with_field(with_field(style, FORMAT, format), DECIMALS, places)
+                }
+                if name == "Alignment" {
+                    let side = attr_of(attrs, "Horizontal") ?? ""
+                    style = with_field(style, ALIGN, if side == "Left" { 1 } else if side == "Center" { 2 } else if side == "Right" { 3 } else { 0 })
+                }
+                if name == "Worksheet" {
+                    tab = Tab.new(attr_of(attrs, "Name") ?? "Лист${tabs.len() + 1}")
+                    open = true
+                    r = 0
+                    column = 0
+                }
+                if name == "Column" {
+                    if num_of(attrs, "Index") is .Some(n) && n >= 1 { column = n - 1 }
+                    let span = std.num.min(num_of(attrs, "Span") ?? 0, 255)
+                    let width = float_of(attr_of(attrs, "Width") ?? "")
+                    for _ in 0..=span {
+                        if width is .Some(w) && column < COLS { tab.widths[column] = std.num.clamp(w.to_i64(), 24, 4000).to_u32() }
+                        column += 1
+                    }
+                }
+                if name == "Row" {
+                    if num_of(attrs, "Index") is .Some(n) && n >= 1 { r = n - 1 }
+                    c = 0
+                }
+                if name == "Cell" {
+                    if num_of(attrs, "Index") is .Some(n) && n >= 1 { c = n - 1 }
+                    across = num_of(attrs, "MergeAcross") ?? 0
+                    formula = attr_of(attrs, "Formula") ?? ""
+                    cell_style = attr_of(attrs, "StyleID") ?? ""
+                    value = ""
+                    kind = ""
+                }
+                if name == "Data" {
+                    kind = attr_of(attrs, "Type") ?? ""
+                    reading = true
+                }
+            }
+            .Text(t) => {
+                if reading { value.push(t) }
+            }
+            .Close { name } => {
+                if name == "Style" { styles.insert(style_id.clone(), style) }
+                if name == "Data" { reading = false }
+                if name == "Cell" && r < ROWS && c < COLS {
+                    let text = formula.clone()
+                    if text.starts_with("=") {
+                        let body = text[1..text.len()].clone()
+                        text = from_r1c1(body, r, c)
+                    }
+                    let held = value.clone()
+                    if kind == "DateTime" && held.len() >= 10 {
+                        let y = (try std.num.parse_u64(held[0..4])).ok() ?? 1900
+                        let m = (try std.num.parse_u64(held[5..7])).ok() ?? 1
+                        let d = (try std.num.parse_u64(held[8..10])).ok() ?? 1
+                        held = "${days_from_civil(y.to_i64(), m.to_i64(), d.to_i64()) + SERIAL_1970}"
+                    }
+                    put_read(mut tab, r, c, move text, held, kind == "String")
+                    if styles.get_cloned(cell_style) is .Some(made) { tab.sheet.set_style(r, c, made) }
+                    c += 1 + std.num.min(across, 16_000)
+                }
+                if name == "Row" { r += 1 }
+                if name == "Worksheet" && open {
+                    tabs.push(std.mem.replace(mut tab, Tab.new("Лист1")))
+                    open = false
+                }
+            }
+        }
+    }
+    if tabs.is_empty() { return .None }
+    .Some(Book.from_tabs(move tabs))
+}

@@ -55,7 +55,7 @@ pub fn save(mut s: State, move path: str) needs { std.sys.Fs } {
         s.saved_rev = s.rev
         s.foreign = false
         let ext = extension(path)
-        s.note = if ext == "CSV" || ext == "TXT" || ext == "PRN" { "Сохранено: только текущий лист, без оформления" } else { "Сохранено в $path" }
+        s.note = if ext == "CSV" || ext == "TXT" || ext == "PRN" || ext == "DIF" || ext == "SLK" || ext == "DBF" { "Сохранено: только текущий лист, без оформления" } else { "Сохранено в $path" }
         s.path = move path
     } else {
         s.note = "Не удалось сохранить $path"

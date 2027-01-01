@@ -2,7 +2,7 @@ Package {
     name: "exqel"
     version: "0.1.0"
     entry: "exqel.main"
-    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "csv", source: .Blood }, Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }]
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "csv", source: .Blood }, Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }, Dep { name: "html", source: .Blood }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }]
     windows: Windows { icon: "assets/exqel.ico", product: "ExQel", description: "ExQel" }
     ffi: Ffi { windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] } }
 }

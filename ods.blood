@@ -1,0 +1,435 @@
+namespace exqel
+
+// OpenDocument spreadsheets (.ods): LibreOffice Calc and OpenOffice.
+
+/// `[$Лист2.A1:.B2]` as OpenDocument writes it becomes `Лист2!A1:B2`.
+fn reference_from_odf(inner: str) -> str {
+    let out = ""
+    let first = true
+    for piece in inner.split(":") {
+        let part = piece.clone()
+        let dot = part.len()
+        for i in 0..part.len() {
+            if part.byte(i) == '.' { dot = i }
+        }
+        if !first { out.push(":") }
+        if dot < part.len() {
+            let sheet = part[0..dot].clone()
+            if sheet.starts_with("$$") { sheet = sheet[1..sheet.len()].clone() }
+            if !sheet.is_empty() { out.push("$sheet!") }
+            out.push(part[dot + 1..part.len()])
+        } else {
+            out.push(part)
+        }
+        first = false
+    }
+    move out
+}
+
+pub fn formula_from_odf(text: str) -> str {
+    let from: u64 = 0
+    if text.starts_with("of:=") { from = 4 } else if text.starts_with("oooc:=") { from = 6 } else if text.starts_with("=") { from = 1 }
+    let out = std.bytes.Bytes.new()
+    let n = text.len()
+    let i = from
+    let quoting = false
+    while i < n {
+        let b = text.byte(i)
+        if b == '"' { quoting = !quoting }
+        if !quoting && b == '[' {
+            let j = i + 1
+            while j < n && text.byte(j) != ']' { j += 1 }
+            out.push_str(reference_from_odf(text[i + 1..j]))
+            i = j + 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    text_of(out.view_of()) ?? ""
+}
+
+/// Puts `[.…]` round every reference and `;` between arguments.
+fn formula_to_odf(raw: str) -> str {
+    let text = foreign_formula(raw)
+    let out = std.bytes.Bytes.new()
+    out.push_str("of:=")
+    let n = text.len()
+    let i: u64 = 0
+    let quoting = false
+    let sheet = ""
+    let open = false
+    while i < n {
+        let b = text.byte(i)
+        if b == '"' { quoting = !quoting }
+        if !quoting && (is_letter(b) || b == '$' || b == '\'') {
+            let j = i
+            if b == '\'' {
+                j += 1
+                while j < n && text.byte(j) != '\'' { j += 1 }
+                j += 1
+            } else {
+                while j < n && (is_letter(text.byte(j)) || is_digit(text.byte(j)) || text.byte(j) == '$' || text.byte(j) == '_') { j += 1 }
+            }
+            if j < n && text.byte(j) == '!' {
+                sheet = text[i..j].clone()
+                i = j + 1
+                continue
+            }
+            let word = text[i..j].clone()
+            let p = Parser { src: word.clone(), at: 0 }
+            if read_ref(mut p) is .Some(_) && p.at == word.len() {
+                if !open { out.push_str("[") }
+                if !sheet.is_empty() { out.push_str("$$$sheet") }
+                sheet = ""
+                out.push_str(".$word")
+                if j < n && text.byte(j) == ':' {
+                    out.push_byte(':')
+                    open = true
+                    j += 1
+                } else {
+                    out.push_str("]")
+                    open = false
+                }
+            } else {
+                out.push_str(word)
+            }
+            i = j
+            continue
+        }
+        out.push_byte(if b == ',' && !quoting { ';' } else { b })
+        i += 1
+    }
+    text_of(out.view_of()) ?? ""
+}
+
+/// `2.5cm` and the like in points.
+fn points_of(length: str) -> u32 {
+    let n = length.len()
+    if n < 3 { return DEFAULT_WIDTH }
+    let value = float_of(length[0..n - 2].clone()) ?? 0.0
+    let unit = length[n - 2..n].clone()
+    let per: f64 = if unit == "cm" { 37.8 } else if unit == "mm" { 3.78 } else if unit == "in" { 96.0 } else { 1.333 }
+    std.num.clamp(std.f64.round(value * per).to_i64(), 24, 4000).to_u32()
+}
+
+fn code_places(attrs: Vec<(str, str)>) -> u32 {
+    std.num.min(num_of(attrs, "decimal-places") ?? 0, 9).to_u32()
+}
+
+/// A `table:table-cell` being read.
+struct OdsCell {
+    formula: str
+    kind: str
+    value: str
+    text: str
+    style: str
+    repeat: u64 = 1
+}
+
+pub fn read_ods(data: [u8]) -> Option<Book> {
+    let archive = match try zip.Archive.from_bytes(data) {
+        .Ok(a) => a
+        .Err(_) => return .None
+    }
+    let content = match try archive.bytes("content.xml", zip.Options.default()) {
+        .Ok(bytes) => bytes
+        .Err(_) => return .None
+    }
+    let events = xml_events(content.view_of())?
+    let formats: Map<str, u32> = Map.new()
+    let styles: Map<str, u32> = Map.new()
+    let widths: Map<str, u32> = Map.new()
+    let format_name = ""
+    let format: u32 = 0
+    let places: u32 = 0
+    let style_name = ""
+    let family = ""
+    let made: u32 = 0
+    let tabs: Vec<Tab> = []
+    let tab = Tab.new("Лист1")
+    let r: u64 = 0
+    let c: u64 = 0
+    let column: u64 = 0
+    let row_repeat: u64 = 1
+    // Cells of the row being read, so that a repeated row can be laid down again.
+    let row: Vec<(u64, str, str, bool, u32)> = []
+    let cell = OdsCell { formula: "", kind: "", value: "", text: "", style: "" }
+    let in_cell = false
+    let paragraphs: u64 = 0
+    let reading = false
+    let comment = false
+    for ev in events {
+        match ev {
+            .Open { name, attrs } => {
+                if name == "number-style" || name == "percentage-style" || name == "currency-style" || name == "date-style" || name == "time-style" {
+                    format_name = attr_of(attrs, "name") ?? ""
+                    format = if name == "percentage-style" { F_PERCENT } else if name == "currency-style" { F_MONEY } else if name == "date-style" { F_DATE } else if name == "time-style" { F_TIME } else { F_GENERAL }
+                    places = 0
+                }
+                if name == "number" {
+                    places = code_places(attrs)
+                    if format == F_GENERAL && attr_of(attrs, "decimal-places").is_some() {
+                        format = if (attr_of(attrs, "grouping") ?? "") == "true" { F_THOUSANDS } else { F_NUMBER }
+                    }
+                }
+                if name == "scientific-number" {
+                    format = F_SCIENCE
+                    places = code_places(attrs)
+                }
+                if name == "style" {
+                    style_name = attr_of(attrs, "name") ?? ""
+                    family = attr_of(attrs, "family") ?? ""
+                    made = 0
+                    if attr_of(attrs, "data-style-name") is .Some(data_name) && formats.get_cloned(data_name) is .Some(f) { made = f }
+                }
+                if name == "text-properties" {
+                    if (attr_of(attrs, "font-weight") ?? "") == "bold" { made |= BOLD }
+                    if (attr_of(attrs, "text-underline-style") ?? "none") != "none" { made |= UNDERLINE }
+                    if (attr_of(attrs, "text-line-through-style") ?? "none") != "none" { made |= STRIKE }
+                    if attr_of(attrs, "color") is .Some(color) && parse_hex(color) is .Some(v) { made = with_field(made, INK, nearest_color(v, true)) }
+                }
+                if name == "table-cell-properties" {
+                    if attr_of(attrs, "background-color") is .Some(color) && color.starts_with("#") && parse_hex(color) is .Some(v) {
+                        made = with_field(made, FILL, nearest_color(v, false))
+                    }
+                }
+                if name == "paragraph-properties" {
+                    let side = attr_of(attrs, "text-align") ?? ""
+                    made = with_field(made, ALIGN, if side == "start" || side == "left" { 1 } else if side == "center" { 2 } else if side == "end" || side == "right" { 3 } else { 0 })
+                }
+                if name == "table-column-properties" && family == "table-column" {
+                    widths.insert(style_name.clone(), points_of(attr_of(attrs, "column-width") ?? ""))
+                }
+                if name == "table" {
+                    tab = Tab.new(attr_of(attrs, "name") ?? "Лист${tabs.len() + 1}")
+                    r = 0
+                    column = 0
+                }
+                if name == "table-column" {
+                    let repeat = num_of(attrs, "number-columns-repeated") ?? 1
+                    let width = widths.get_cloned(attr_of(attrs, "style-name") ?? "") ?? DEFAULT_WIDTH
+                    if repeat <= 512 && width != DEFAULT_WIDTH {
+                        for i in 0..repeat {
+                            if column + i < COLS { tab.widths[column + i] = width }
+                        }
+                    }
+                    column += repeat
+                }
+                if name == "table-row" {
+                    row_repeat = num_of(attrs, "number-rows-repeated") ?? 1
+                    row.clear()
+                    c = 0
+                }
+                if name == "table-cell" || name == "covered-table-cell" {
+                    in_cell = true
+                    paragraphs = 0
+                    let kind = attr_of(attrs, "value-type") ?? ""
+                    let value = if kind == "date" {
+                        attr_of(attrs, "date-value") ?? ""
+                    } else if kind == "boolean" {
+                        upper(attr_of(attrs, "boolean-value") ?? "")
+                    } else if kind == "time" {
+                        attr_of(attrs, "time-value") ?? ""
+                    } else {
+                        attr_of(attrs, "value") ?? ""
+                    }
+                    cell = OdsCell {
+                        formula: attr_of(attrs, "formula") ?? "",
+                        kind: move kind,
+                        value: move value,
+                        text: "",
+                        style: attr_of(attrs, "style-name") ?? "",
+                        repeat: num_of(attrs, "number-columns-repeated") ?? 1,
+                    }
+                }
+                if name == "annotation" { comment = true }
+                if name == "p" && in_cell && !comment {
+                    if paragraphs > 0 { cell.text.push("\n") }
+                    paragraphs += 1
+                    reading = true
+                }
+                if name == "s" && reading {
+                    for _ in 0..std.num.min(num_of(attrs, "c") ?? 1, 1000) { cell.text.push(" ") }
+                }
+                if name == "tab" && reading { cell.text.push("\t") }
+            }
+            .Text(t) => {
+                if reading && !comment { cell.text.push(t) }
+            }
+            .Close { name } => {
+                if name == "number-style" || name == "percentage-style" || name == "currency-style" || name == "date-style" || name == "time-style" {
+                    formats.insert(format_name.clone(), with_field(with_field(0, FORMAT, format), DECIMALS, places))
+                }
+                if name == "style" && family == "table-cell" { styles.insert(style_name.clone(), made) }
+                if name == "annotation" { comment = false }
+                if name == "p" { reading = false }
+                if name == "table-cell" || name == "covered-table-cell" {
+                    in_cell = false
+                    let style = styles.get_cloned(cell.style) ?? 0
+                    let value = if cell.kind == "string" || cell.kind == "" { cell.text.clone() } else { cell.value.clone() }
+                    if cell.kind == "date" && value.len() >= 10 {
+                        let y = (try std.num.parse_u64(value[0..4])).ok() ?? 1900
+                        let m = (try std.num.parse_u64(value[5..7])).ok() ?? 1
+                        let d = (try std.num.parse_u64(value[8..10])).ok() ?? 1
+                        value = "${days_from_civil(y.to_i64(), m.to_i64(), d.to_i64()) + SERIAL_1970}"
+                        if field(style, FORMAT) == F_GENERAL { style = with_field(style, FORMAT, F_DATE) }
+                    }
+                    let formula = if cell.formula.is_empty() { "" } else { formula_from_odf(cell.formula) }
+                    let filled = !value.is_empty() || !formula.is_empty()
+                    // Thousands of styled blank cells are padding, not data.
+                    if filled || style != 0 && cell.repeat <= 64 {
+                        for i in 0..std.num.min(cell.repeat, 1024) {
+                            if c + i < COLS { row.push((c + i, formula.clone(), value.clone(), cell.kind == "string" || cell.kind == "", style)) }
+                        }
+                    }
+                    c += cell.repeat
+                }
+                if name == "table-row" {
+                    let holds = false
+                    for item in row {
+                        if !item.1.is_empty() || !item.2.is_empty() { holds = true }
+                    }
+                    let times = if holds { std.num.min(row_repeat, 1000) } else if row_repeat <= 64 { row_repeat } else { 0 }
+                    for n in 0..times {
+                        if r + n >= ROWS { break }
+                        for item in row {
+                            put_read(mut tab, r + n, item.0, item.1.clone(), item.2, item.3)
+                            if item.4 != 0 { tab.sheet.set_style(r + n, item.0, item.4) }
+                        }
+                    }
+                    r += row_repeat
+                }
+                if name == "table" { tabs.push(std.mem.replace(mut tab, Tab.new("Лист1"))) }
+            }
+        }
+    }
+    if tabs.is_empty() { return .None }
+    .Some(Book.from_tabs(move tabs))
+}
+
+const ODS_TYPE: str = "application/vnd.oasis.opendocument.spreadsheet"
+
+const OFFICE_NS: str = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:number=\"urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0\" xmlns:of=\"urn:oasis:names:tc:opendocument:xmlns:of:1.2\""
+
+fn number_style(style: u32, name: str) -> str {
+    let places = field(style, DECIMALS)
+    let number = "<number:number number:decimal-places=\"$places\" number:min-decimal-places=\"$places\" number:min-integer-digits=\"1\"/>"
+    let grouped = "<number:number number:decimal-places=\"$places\" number:min-decimal-places=\"$places\" number:min-integer-digits=\"1\" number:grouping=\"true\"/>"
+    match field(style, FORMAT) {
+        1 => "<number:number-style style:name=\"$name\">$number</number:number-style>"
+        2 => "<number:number-style style:name=\"$name\">$grouped</number:number-style>"
+        3 => "<number:percentage-style style:name=\"$name\">$number<number:text>%</number:text></number:percentage-style>"
+        4 => "<number:currency-style style:name=\"$name\">$grouped<number:text> </number:text><number:currency-symbol>₽</number:currency-symbol></number:currency-style>"
+        5 => "<number:number-style style:name=\"$name\"><number:scientific-number number:decimal-places=\"$places\" number:min-integer-digits=\"1\" number:min-exponent-digits=\"2\"/></number:number-style>"
+        6 => "<number:date-style style:name=\"$name\"><number:day number:style=\"long\"/><number:text>.</number:text><number:month number:style=\"long\"/><number:text>.</number:text><number:year number:style=\"long\"/></number:date-style>"
+        7 => "<number:time-style style:name=\"$name\"><number:hours number:style=\"long\"/><number:text>:</number:text><number:minutes number:style=\"long\"/></number:time-style>"
+        _ => ""
+    }
+}
+
+fn cell_style(style: u32, name: str) -> str {
+    let data = if field(style, FORMAT) == F_GENERAL { "" } else { " style:data-style-name=\"N$name\"" }
+    let text = ""
+    if style & BOLD != 0 { text.push(" fo:font-weight=\"bold\"") }
+    if style & UNDERLINE != 0 { text.push(" style:text-underline-style=\"solid\"") }
+    if style & STRIKE != 0 { text.push(" style:text-line-through-style=\"solid\"") }
+    if field(style, INK) > 0 { text.push(" fo:color=\"#${hex6(export_color(field(style, INK), true))}\"") }
+    let parts = ""
+    if field(style, FILL) > 0 { parts.push("<style:table-cell-properties fo:background-color=\"#${hex6(export_color(field(style, FILL), false))}\"/>") }
+    let side = match field(style, ALIGN) { 1 => "start", 2 => "center", 3 => "end", _ => "" }
+    if !side.is_empty() { parts.push("<style:paragraph-properties fo:text-align=\"$side\"/>") }
+    if !text.is_empty() { parts.push("<style:text-properties$text/>") }
+    "<style:style style:name=\"$name\" style:family=\"table-cell\"$data>$parts</style:style>"
+}
+
+fn gap(mut out: std.bytes.Bytes, cells: u64) {
+    if cells > 0 { out.push_str("<table:table-cell table:number-columns-repeated=\"$cells\"/>") }
+}
+
+pub fn write_ods(b: Book) -> Option<Vec<u8>> {
+    let formats = ""
+    let styles = ""
+    let index: Map<u32, u64> = Map.new()
+    let widths: Map<u32, u64> = Map.new()
+    let tables = std.bytes.Bytes.new()
+    let k = Calc.new()
+    for i in tab_indices(b) {
+        tables.push_str("<table:table table:name=\"${escaped(b.name_of(i))}\">")
+        let ids = ids_of(b, i)
+        let (_, cols) = used_of(ids)
+        for c in 0..std.num.max(cols, 1) {
+            let w = width_in(b, i, c)
+            if !widths.contains(w) {
+                let n = widths.len() + 1
+                widths.insert(w, n)
+                styles.push("<style:style style:name=\"co$n\" style:family=\"table-column\"><style:table-column-properties style:column-width=\"${w.to_f64() / 37.8}cm\"/></style:style>")
+            }
+            tables.push_str("<table:table-column table:style-name=\"co${widths.get_cloned(w) ?? 0}\"/>")
+        }
+        let row: u64 = 0
+        let col: u64 = 0
+        let open = false
+        for id in ids {
+            let r = id / COLS
+            let c = id % COLS
+            if !open || r != row {
+                if open {
+                    tables.push_str("</table:table-row>")
+                    row += 1
+                }
+                if r > row { tables.push_str("<table:table-row table:number-rows-repeated=\"${r - row}\"><table:table-cell/></table:table-row>") }
+                tables.push_str("<table:table-row>")
+                open = true
+                row = r
+                col = 0
+            }
+            gap(mut tables, c - col)
+            col = c + 1
+            let cell = cell_out(b, mut k, i, r, c)
+            let attrs = ""
+            let style = cell.style
+            if style != 0 {
+                if !index.contains(style) {
+                    let n = index.len() + 1
+                    index.insert(style, n)
+                    formats.push(number_style(style, "Nce$n"))
+                    styles.push(cell_style(style, "ce$n"))
+                }
+                attrs.push(" table:style-name=\"ce${index.get_cloned(style) ?? 0}\"")
+            }
+            if !cell.formula.is_empty() { attrs.push(" table:formula=\"${escaped(formula_to_odf(cell.formula))}\"") }
+            if cell.number is .Some(x) {
+                let format = field(style, FORMAT)
+                if format == F_DATE {
+                    let (y, m, d) = civil_from_days(std.f64.floor(x).to_i64() - SERIAL_1970)
+                    let mm = if m < 10 { "0$m" } else { "$m" }
+                    let dd = if d < 10 { "0$d" } else { "$d" }
+                    attrs.push(" office:value-type=\"date\" office:date-value=\"$y-$mm-$dd\"")
+                } else if format == F_PERCENT {
+                    attrs.push(" office:value-type=\"percentage\" office:value=\"$x\"")
+                } else {
+                    attrs.push(" office:value-type=\"float\" office:value=\"$x\"")
+                }
+            } else if !cell.text.is_empty() {
+                attrs.push(" office:value-type=\"string\"")
+            }
+            let body = if cell.text.is_empty() { "" } else { "<text:p>${escaped(cell.text)}</text:p>" }
+            tables.push_str("<table:table-cell$attrs>$body</table:table-cell>")
+        }
+        if open { tables.push_str("</table:table-row>") }
+        tables.push_str("</table:table>")
+    }
+    let content = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<office:document-content $OFFICE_NS office:version=\"1.2\"><office:automatic-styles>$formats$styles</office:automatic-styles><office:body><office:spreadsheet>${text_of(tables.view_of()) ?? ""}</office:spreadsheet></office:body></office:document-content>"
+    let manifest = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.2\"><manifest:file-entry manifest:full-path=\"/\" manifest:media-type=\"$ODS_TYPE\"/><manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/></manifest:manifest>"
+    let a = zip.Archive.new()
+    // The type comes first and uncompressed, so that programs can recognise the file.
+    let mime = std.bytes.of_str(ODS_TYPE)
+    let first = try a.put("mimetype", mime.view_of(), .Stored)
+    let body = std.bytes.of_str(content)
+    let second = try a.put("content.xml", body.view_of(), .Deflated)
+    let list = std.bytes.of_str(manifest)
+    let third = try a.put("META-INF/manifest.xml", list.view_of(), .Deflated)
+    if first.is_err() || second.is_err() || third.is_err() { return .None }
+    .Some(a.to_bytes())
+}

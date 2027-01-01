@@ -30,6 +30,13 @@ pub fn encode(b: Book, path: str) -> Option<Vec<u8>> {
     if ext == "TXT" { return .Some(bytes_of(write_txt(b))) }
     if ext == "PRN" { return .Some(bytes_of(write_prn(b))) }
     if is_ooxml(ext) { return write_xlsx(b, ext) }
+    if ext == "ODS" { return write_ods(b) }
+    if ext == "XML" { return .Some(bytes_of(write_xml2003(b))) }
+    if ext == "HTM" || ext == "HTML" { return .Some(bytes_of(write_html(b))) }
+    if ext == "MHT" || ext == "MHTML" { return .Some(bytes_of(write_mht(b))) }
+    if ext == "DIF" { return .Some(write_dif(b)) }
+    if ext == "SLK" { return .Some(write_slk(b)) }
+    if ext == "DBF" { return write_dbf(b) }
     if ext == "EXQEL" || ext == "" { return .Some(bytes_of(to_native(b))) }
     .None
 }
@@ -50,6 +57,13 @@ pub fn decode(data: [u8], path: str) -> Option<Book> {
     }
     if ext == "TXT" { return .Some(book_of_rows(parse_tsv(decode_text(data)))) }
     if ext == "PRN" { return .Some(read_prn(decode_text(data))) }
+    if ext == "ODS" { return read_ods(data) }
+    if ext == "XML" { return read_xml2003(data) }
+    if ext == "HTM" || ext == "HTML" { return read_html(data) }
+    if ext == "MHT" || ext == "MHTML" { return read_mht(data) }
+    if ext == "DIF" { return read_dif(decode_text(data)) }
+    if ext == "SLK" { return read_slk(decode_text(data)) }
+    if ext == "DBF" { return read_dbf(data) }
     from_native(text_of(data)?)
 }
 
