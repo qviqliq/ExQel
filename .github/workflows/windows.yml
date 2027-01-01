@@ -44,3 +44,15 @@ jobs:
         run: |
           $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
           blood test
+      - name: Проверка запуска
+        if: always()
+        shell: pwsh
+        run: |
+          Set-Content t.csv 'a,b' -Encoding utf8
+          $p = Start-Process dist\ExQel.exe -ArgumentList '--convert','t.csv','t.xlsx' -PassThru -Wait -RedirectStandardError err.txt -RedirectStandardOutput out.txt
+          "convert: exit $($p.ExitCode)"; Get-Content err.txt, out.txt
+          $p = Start-Process dist\ExQel.exe -PassThru -RedirectStandardError err.txt -RedirectStandardOutput out.txt
+          $null = $p.Handle
+          Start-Sleep 15
+          if ($p.HasExited) { "window: process ended, exit $($p.ExitCode)" } else { $p.Refresh(); "window: running, title '$($p.MainWindowTitle)'"; Stop-Process -Id $p.Id }
+          Get-Content err.txt, out.txt
