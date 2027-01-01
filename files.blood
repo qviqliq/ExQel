@@ -47,8 +47,16 @@ fn one_sheet(move sheet: Sheet) -> Book {
     move b
 }
 
+/// Opens a file under any name: by its extension first, by what is inside it otherwise.
 pub fn decode(data: [u8], path: str) -> Option<Book> {
     let ext = extension(path)
+    // Any bytes pass for a text table, so a package or an old workbook named as one is not text.
+    if (ext == "CSV" || ext == "TXT" || ext == "PRN") && (is_zip(data) || is_ole(data)) { return sniff(data) }
+    if by_name(data, ext) is .Some(book) { return .Some(move book) }
+    sniff(data)
+}
+
+fn by_name(data: [u8], ext: str) -> Option<Book> {
     // A zip archive, whatever the name says.
     if is_ooxml(ext) { return read_xlsx(data) }
     if ext == "CSV" {
@@ -184,4 +192,54 @@ fn looks_like_markup(data: [u8]) -> bool {
         if b != ' ' && b != '\n' && b != '\r' && b != '\t' && b != 0xEF && b != 0xBB && b != 0xBF { return false }
     }
     false
+}
+
+fn starts(data: [u8], mark: str) -> bool {
+    if data.len() < mark.len() { return false }
+    for i in 0..mark.len() {
+        if data[i] != mark.byte(i) { return false }
+    }
+    true
+}
+
+fn is_zip(data: [u8]) -> bool { starts(data, "PK") }
+
+fn is_ole(data: [u8]) -> bool { data.len() > 8 && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0 }
+
+/// Tells the format from the content.
+fn sniff(data: [u8]) -> Option<Book> {
+    if is_ole(data) { return read_biff(data) }
+    if is_zip(data) {
+        if read_xlsx(data) is .Some(book) { return .Some(move book) }
+        if read_xlsb(data) is .Some(book) { return .Some(move book) }
+        return read_ods(data)
+    }
+    if starts(data, MAGIC) { return from_native(text_of(data)?) }
+    if starts(data, "MIME-Version") { return read_mht(data) }
+    if starts(data, "TABLE\r") || starts(data, "TABLE\n") { return read_dif(decode_text(data)) }
+    if starts(data, "ID;P") { return read_slk(decode_text(data)) }
+    if starts(data, "%PDF") { return .None }
+    if looks_like_markup(data) {
+        if read_xml2003(data) is .Some(book) { return .Some(move book) }
+        return read_html(data)
+    }
+    // dBase begins with a version byte.
+    if data.len() > 32 && (data[0] == 0x03 || data[0] == 0x30 || data[0] == 0x83 || data[0] == 0x8B || data[0] == 0xF5) { return read_dbf(data) }
+    plain_table(data)
+}
+
+/// Anything else that is readable text is a table split by tabs or commas.
+fn plain_table(data: [u8]) -> Option<Book> {
+    let utf16 = data.len() >= 2 && (data[0] == 0xFF && data[1] == 0xFE || data[0] == 0xFE && data[1] == 0xFF)
+    if data.is_empty() { return .None }
+    if !utf16 {
+        for i in 0..data.len() {
+            let b = data[i]
+            if b < 32 && b != '\t' && b != '\n' && b != '\r' && b != 0x0C && b != 0x1A { return .None }
+        }
+    }
+    let text = decode_text(data)
+    if text.contains("\t") { return .Some(book_of_rows(parse_tsv(text))) }
+    let sheet = from_csv(text)?
+    .Some(one_sheet(move sheet))
 }

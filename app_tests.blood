@@ -319,3 +319,16 @@ test "binary formula tokens turn back into text" {
     assert text == "SUM($$A$$1:A2)*2"
     assert read_biff(tokens.view_of()) is .None
 }
+
+test "a file is recognised by what is inside it, whatever its name" {
+    let b = Book.new()
+    b.sheet.set(0, 0, "Чай")
+    b.sheet.set(0, 1, "=2*3")
+    for ext in ["xlsx", "ods", "xml", "html", "mht", "slk", "exqel", "csv"] {
+        let data = encode(b, "x.$ext") ?? []
+        let back = decode(data.view_of(), "x.excel") ?? Book.new()
+        assert back.sheet.raw(0, 0) == "Чай"
+    }
+    let junk: Vec<u8> = [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0]
+    assert decode(junk.view_of(), "x.excel") is .None
+}

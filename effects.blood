@@ -14,9 +14,13 @@ fn write_bytes(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs } {
     done.is_ok()
 }
 
-fn read_book(path: str) -> Option<Book> needs { std.sys.Fs } {
+/// The book, and whether saving it back under this name would keep the file's own format.
+fn read_book(path: str) -> Option<(Book, bool)> needs { std.sys.Fs } {
     let data = read_bytes(path)?
-    decode(data.view_of(), path)
+    // A workbook of another program may carry any name, even ours: look at what is inside.
+    let own = is_own(path) && text_of(data.view_of()) is .Some(text) && text.starts_with("exqel ")
+    let book = decode(data.view_of(), path)?
+    .Some((move book, own))
 }
 
 /// Whether saving back to this name keeps everything ExQel knows.
@@ -27,9 +31,15 @@ fn is_own(path: str) -> bool {
 
 /// Opens `path`, or an unsaved copy left by a window that closed with changes.
 pub fn open_state(move path: str, settings: Settings) -> Option<State> needs { std.sys.Fs } {
-    let book = if std.sys.Fs.exists(path) ?? false { read_book(path)? } else { Book.new() }
+    let book = Book.new()
+    let foreign = false
+    if std.sys.Fs.exists(path) ?? false {
+        let (found, own) = read_book(path)?
+        book = move found
+        foreign = !own
+    }
     let s = State.new(move path, move book, settings)
-    s.foreign = !is_own(s.path) && (std.sys.Fs.exists(s.path) ?? false)
+    s.foreign = foreign
     // The unsaved copy is always in ExQel's own format, whatever the file is.
     let spare = read_bytes(spare_path(s.path))
     if spare is .Some(data) && text_of(data.view_of()) is .Some(text) && from_native(text) is .Some(found) {
@@ -91,9 +101,9 @@ pub fn save(mut s: State, move path: str) -> bool needs { std.sys.Fs } {
 
 pub fn open(mut s: State, move path: str) needs { std.sys.Fs } {
     match read_book(path) {
-        .Some(book) => {
+        .Some((book, own)) => {
             s.load(move book)
-            s.foreign = !is_own(path)
+            s.foreign = !own
             s.path = move path
             s.note = "Открыт ${s.path}"
         }
