@@ -1,0 +1,160 @@
+namespace exqel
+
+// Looking for a newer release on GitHub. The request is made by the system's `curl` in the
+// background, so the window never waits for the network.
+
+pub const VERSION: str = "0.2.0"
+const LATEST: str = "https://api.github.com/repos/qviqliq/ExQel/releases/latest"
+pub const RELEASES: str = "https://github.com/qviqliq/ExQel/releases"
+
+/// How long an answer is waited for.
+const PATIENCE_NS: u64 = 15_000_000_000
+
+fn temp_file(name: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TEMP") is .Some(dir) { return std.path.join(dir, name) }
+    std.path.join("/tmp", name)
+}
+
+fn system_tool(name: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SystemRoot") is .Some(root) { return std.path.join(root, name) }
+    name.clone()
+}
+
+/// Starts a program and leaves it to itself; its output goes to `out`.
+fn launch(move cmd: std.sys.Command, move out: std.sys.Stream) -> bool needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: move out, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true }
+    match try std.sys.spawn_io(cmd, options) {
+        .Ok(child) => match child.detach() {
+            .Ok(_) => true
+            .Err(failed) => {
+                let std.sys.IoDetachError { child, error: _ } = move failed
+                child.abort()
+                false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+/// Opens a web page in the user's browser.
+pub fn open_page(url: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(system_tool("explorer.exe"))
+    cmd.args.push(url.clone())
+    launch(move cmd, .Null)
+}
+
+/// Asks for the latest release. A `quiet` check speaks only when there is something new.
+pub fn start_check(mut s: State, quiet: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.checking { return }
+    for name in ["exqel-release.json", "exqel-release.status"] {
+        let path = temp_file(name)
+        if std.sys.Fs.exists(path) ?? false {
+            let removed = try std.sys.Fs.remove(path)
+            if removed.is_err() { return }
+        }
+    }
+    let cmd = std.sys.command(if std.os.target() is .Windows { system_tool("System32\\curl.exe") } else { "curl" })
+    for arg in ["-s", "-L", "--max-time", "12", "-w", "%{http_code}", "-o"] { cmd.args.push(arg.clone()) }
+    cmd.args.push(temp_file("exqel-release.json"))
+    cmd.args.push(LATEST.clone())
+    s.quiet = quiet
+    s.check_until = 0
+    s.checking = launch(move cmd, .File { path: temp_file("exqel-release.status") })
+    if !quiet { s.tell(if s.checking { "Проверяю обновления…" } else { "Не удалось запустить проверку обновлений" }) }
+}
+
+/// Looks whether the answer has come. `true` when what is shown changed.
+pub fn poll_check(mut s: State, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !s.checking { return false }
+    if s.check_until == 0 { s.check_until = now_ns + PATIENCE_NS }
+    let told: Option<str> = try std.sys.Fs.read_text(temp_file("exqel-release.status"))
+    let code = match told {
+        .Some(text) => text.trim().clone()
+        .None => ""
+    }
+    if code.is_empty() {
+        if now_ns < s.check_until { return false }
+        s.finish_check("", "")
+        return true
+    }
+    let reply: Option<str> = try std.sys.Fs.read_text(temp_file("exqel-release.json"))
+    let body = match reply {
+        .Some(text) => move text
+        .None => ""
+    }
+    s.finish_check(code, body)
+    true
+}
+
+fn State.tell(mut s: State, text: str) {
+    s.update_note = text.clone()
+    s.note = text.clone()
+}
+
+/// Takes in what the server answered: its status code and body.
+pub fn State.finish_check(mut s: State, code: str, body: str) {
+    s.checking = false
+    s.newer = false
+    let tag: Option<str> = if code == "200" { release_tag(body) } else { .None }
+    if tag is .Some(found) && newer_than(found, VERSION) {
+        s.newer = true
+        s.tell("Доступна новая версия $found")
+        return
+    }
+    let answer = if tag is .Some(_) {
+        "У вас последняя версия $VERSION"
+    } else if code == "404" {
+        "Опубликованных версий пока нет"
+    } else {
+        "Не удалось проверить обновления"
+    }
+    if s.quiet { s.update_note = "" } else { s.tell(answer) }
+}
+
+/// The value of `"tag_name"` in the answer.
+pub fn release_tag(body: str) -> Option<str> {
+    let seen_key = false
+    for piece in body.split("\"") {
+        let text: str = piece.clone()
+        if seen_key {
+            // Between the key and its value stands only the colon.
+            if text.trim() == ":" { continue }
+            return .Some(move text)
+        }
+        seen_key = text == "tag_name"
+    }
+    .None
+}
+
+fn version_parts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u64 = 0
+    let digits = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' {
+            n = n * 10 + (b - '0').to_u64()
+            digits = true
+        } else if digits {
+            out.push(n)
+            n = 0
+            digits = false
+            // A suffix such as `-beta` is not part of the number.
+            if b != '.' { break }
+        }
+    }
+    if digits { out.push(n) }
+    move out
+}
+
+/// Whether version `a` comes after `b`: `v0.10` is newer than `0.9.1`.
+pub fn newer_than(a: str, b: str) -> bool {
+    let x = version_parts(a)
+    let y = version_parts(b)
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let l = if i < x.len() { x[i] } else { 0 }
+        let r = if i < y.len() { y[i] } else { 0 }
+        if l != r { return l > r }
+    }
+    false
+}

@@ -1,0 +1,536 @@
+namespace exqel
+
+// The top of the window, laid out as Excel's ribbon: a line of tabs with quick access, and under
+// it the commands of the chosen tab in named groups. Every button is described once, as a `Ctl`,
+// so the mouse, the keyboard, tooltips and screen readers all see the same list.
+
+const TAB_H: f32 = 30.0
+const BODY_H: f32 = 88.0
+/// Height of a group's buttons, above its name.
+const GROUP_H: f32 = 66.0
+const SMALL_H: f32 = 22.0
+const TIP_H: f32 = 22.0
+const MENU_W: f32 = 190.0
+const MENU_LINE: f32 = 26.0
+
+/// How a button looks.
+@derive(Copy)
+pub enum Face {
+    /// A large drawing over the name.
+    Tall(Icon)
+    /// A drawing beside the name.
+    Side(Icon)
+    /// A drawing only.
+    Glyph(Icon)
+    Word
+    Strong
+    /// A switch with its box.
+    Check
+    /// One choice of several.
+    Radio
+    /// Text that cannot be pressed.
+    Note
+}
+
+/// One button of the ribbon. `name` is unique among what is on screen: it keys the button, is
+/// read out by screen readers and starts its tooltip.
+pub struct Ctl {
+    pub name: str
+    text: str
+    keys: str = ""
+    face: Face = .Word
+    pub msg: Option<Msg> = .None
+    on: bool = false
+    w: f32
+    col: u64 = 0
+    line: u64 = 0
+}
+
+@derive(Copy)
+enum Group {
+    Clipboard
+    Font
+    Alignment
+    Number
+    Cells
+    Editing
+    Theme
+    Zoom
+    Show
+    Input
+    Updates
+    Files
+}
+
+fn home_groups() -> Vec<Group> { [.Clipboard, .Font, .Alignment, .Number, .Cells, .Editing] }
+
+fn view_groups() -> Vec<Group> { [.Theme, .Zoom, .Show, .Input, .Updates] }
+
+fn tab_groups(panel: Panel) -> Vec<Group> {
+    match panel {
+        .File => [.Files]
+        .Options => view_groups()
+        _ => home_groups()
+    }
+}
+
+fn group_width(g: Group) -> f32 {
+    match g {
+        .Clipboard => 172.0
+        .Font => 92.0
+        .Alignment => 96.0
+        .Number => 116.0
+        .Cells => 180.0
+        .Editing => 210.0
+        .Theme => 112.0
+        .Zoom => 106.0
+        .Show => 304.0
+        .Input => 176.0
+        .Updates => 208.0
+        .Files => 370.0
+    }
+}
+
+fn group_name(g: Group) -> str {
+    match g {
+        .Clipboard => "Буфер обмена"
+        .Font => "Шрифт"
+        .Alignment => "Выравнивание"
+        .Number => "Число"
+        .Cells => "Ячейки"
+        .Editing => "Редактирование"
+        .Theme => "Тема"
+        .Zoom => "Масштаб"
+        .Show => "Показать"
+        .Input => "Ввод и расчёт"
+        .Updates => "Обновления"
+        .Files => "Файл"
+    }
+}
+
+/// Whole groups move to further lines when the window is too narrow for one.
+fn group_rows(groups: Vec<Group>, width: f32) -> Vec<u64> {
+    let widths: Vec<f32> = []
+    for i in 0..groups.len() { widths.push(group_width(groups[i])) }
+    wrap_rows(widths, width)
+}
+
+fn last_row(rows: Vec<u64>) -> u64 { if rows.is_empty() { 0 } else { rows[rows.len() - 1] } }
+
+/// The lines of groups the ribbon holds. Every tab gets as many, so the sheet never jumps.
+fn ribbon_lines(width: f32) -> u64 {
+    std.num.max(last_row(group_rows(home_groups(), width)), last_row(group_rows(view_groups(), width))) + 1
+}
+
+pub fn ribbon_height(s: State, seen: Seen) -> f32 {
+    if !s.settings.toolbar { return 0.0 }
+    TAB_H + BODY_H * ribbon_lines(seen.w.to_f32()).to_f32()
+}
+
+fn ribbon_msg(cmd: Cmd, seen: Seen) -> Msg { .Do { cmd, seen } }
+
+fn tall(icon: Icon, name: str, text: str, w: f32, col: u64, msg: Msg) -> Ctl {
+    Ctl { name: name.clone(), text: text.clone(), face: .Tall(icon), msg: .Some(move msg), w, col }
+}
+
+fn side(icon: Icon, name: str, w: f32, col: u64, line: u64, msg: Msg) -> Ctl {
+    Ctl { name: name.clone(), text: name.clone(), face: .Side(icon), msg: .Some(move msg), w, col, line }
+}
+
+fn glyph(icon: Icon, name: str, col: u64, line: u64, on: bool, msg: Msg) -> Ctl {
+    Ctl { name: name.clone(), text: "", face: .Glyph(icon), msg: .Some(move msg), on, w: 26.0, col, line }
+}
+
+fn word(name: str, text: str, w: f32, col: u64, line: u64, on: bool, msg: Msg) -> Ctl {
+    Ctl { name: name.clone(), text: text.clone(), msg: .Some(move msg), on, w, col, line }
+}
+
+fn check(name: str, w: f32, col: u64, line: u64, on: bool, what: Option_, seen: Seen) -> Ctl {
+    Ctl { name: name.clone(), text: name.clone(), face: .Check, msg: .Some(.Set { what, seen }), on, w, col, line }
+}
+
+fn choice(name: str, w: f32, line: u64, on: bool, what: Option_, seen: Seen) -> Ctl {
+    Ctl { name: name.clone(), text: name.clone(), face: .Radio, msg: .Some(.Set { what, seen }), on, w, line }
+}
+
+fn keyed(move c: Ctl, keys: str) -> Ctl {
+    c.keys = keys.clone()
+    move c
+}
+
+fn group_ctls(s: State, g: Group, seen: Seen) -> Vec<Ctl> {
+    let style = s.book.sheet.style(s.r, s.c)
+    let shape = field(style, FORMAT)
+    let align = field(style, ALIGN)
+    let st = s.settings
+    match g {
+        .Clipboard => [
+            keyed(tall(.Paste, "Вставить", "Вставить", 60.0, 0, ribbon_msg(.Paste, seen)), "Ctrl+V")
+            keyed(side(.Cut, "Вырезать", 104.0, 1, 0, ribbon_msg(.Cut, seen)), "Ctrl+X")
+            keyed(side(.Copy, "Копировать", 104.0, 1, 1, ribbon_msg(.CopyCells, seen)), "Ctrl+C")
+        ]
+        .Font => [
+            keyed(Ctl { face: .Strong, ..word("Жирный", "Ж", 26.0, 0, 0, style & BOLD != 0, ribbon_msg(.Bold, seen)) }, "Ctrl+B")
+            keyed(word("Подчёркнутый", "Ч̲", 26.0, 0, 0, style & UNDERLINE != 0, ribbon_msg(.Underline, seen)), "Ctrl+U")
+            keyed(glyph(.Strike, "Зачёркнутый", 0, 0, style & STRIKE != 0, ribbon_msg(.Strike, seen)), "Ctrl+5")
+            glyph(.Fill, "Цвет заливки", 0, 1, false, ribbon_msg(.FillColor, seen))
+            glyph(.Ink, "Цвет текста", 0, 1, false, ribbon_msg(.InkColor, seen))
+        ]
+        .Alignment => [
+            glyph(.AlignLeft, "По левому краю", 0, 0, align == 1, ribbon_msg(.AlignLeft, seen))
+            glyph(.AlignCenter, "По центру", 0, 0, align == 2, ribbon_msg(.AlignCenter, seen))
+            glyph(.AlignRight, "По правому краю", 0, 0, align == 3, ribbon_msg(.AlignRight, seen))
+        ]
+        .Number => {
+            let name = match shape {
+                1 => "Числовой"
+                2 => "С разрядами"
+                3 => "Процентный"
+                4 => "Денежный"
+                5 => "Научный"
+                6 => "Дата"
+                7 => "Время"
+                _ => "Общий"
+            }
+            [
+                keyed(word("Формат числа", "$name  ▾", 108.0, 0, 0, s.panel == .Format, ribbon_msg(.FormatPanel, seen)), "Ctrl+1")
+                keyed(word("Рубли", "₽", 34.0, 0, 1, shape == F_MONEY, ribbon_msg(.Money, seen)), "Ctrl+Shift+4")
+                keyed(word("Проценты", "%", 34.0, 0, 1, shape == F_PERCENT, ribbon_msg(.Percent, seen)), "Ctrl+Shift+5")
+                keyed(word("Разряды", "000", 36.0, 0, 1, shape == F_THOUSANDS, ribbon_msg(.Thousands, seen)), "Ctrl+Shift+1")
+                word("Больше знаков после запятой", "←,0", 52.0, 0, 2, false, ribbon_msg(.MoreDecimals, seen))
+                word("Меньше знаков после запятой", ",00→", 52.0, 0, 2, false, ribbon_msg(.LessDecimals, seen))
+            ]
+        }
+        .Cells => [
+            keyed(tall(.InsertCells, "Вставить строки", "Вставить", 58.0, 0, ribbon_msg(.Insert, seen)), "Ctrl+=")
+            keyed(tall(.RemoveCells, "Удалить строки", "Удалить", 56.0, 1, ribbon_msg(.Remove, seen)), "Ctrl+-")
+            Ctl { on: s.panel == .Format, ..tall(.FormatCells, "Формат ячеек", "Формат", 56.0, 2, ribbon_msg(.FormatPanel, seen)) }
+        ]
+        .Editing => [
+            keyed(side(.Sum, "Автосумма", 146.0, 0, 0, ribbon_msg(.AutoSum, seen)), "Alt+=")
+            side(.SortUp, "Сортировка А→Я", 146.0, 0, 1, ribbon_msg(.SortUp, seen))
+            side(.SortDown, "Сортировка Я→А", 146.0, 0, 2, ribbon_msg(.SortDown, seen))
+            keyed(Ctl { on: s.panel == .Find, ..tall(.Find, "Найти", "Найти", 56.0, 1, ribbon_msg(.Find, seen)) }, "Ctrl+F")
+        ]
+        .Theme => [
+            choice("Тёмная тема", 112.0, 0, st.dark, .DarkTheme, seen)
+            choice("Светлая тема", 112.0, 1, !st.dark, .LightTheme, seen)
+        ]
+        .Zoom => [
+            word("Увеличить масштаб", "Крупнее", 104.0, 0, 0, false, .Set { what: .ZoomIn, seen })
+            Ctl { name: "Масштаб", text: "${st.zoom}%", face: .Note, w: 104.0, line: 1 }
+            word("Уменьшить масштаб", "Мельче", 104.0, 0, 2, false, .Set { what: .ZoomOut, seen })
+        ]
+        .Show => [
+            check("Сетка", 128.0, 0, 0, st.grid, .Grid, seen)
+            check("Заголовки", 128.0, 0, 1, st.headings, .Headings, seen)
+            keyed(check("Формулы", 128.0, 0, 2, st.show_formulas, .ShowFormulas, seen), "Ctrl+`")
+            check("Строка формул", 172.0, 1, 0, st.formula_bar, .FormulaBar, seen)
+            check("Строка состояния", 172.0, 1, 1, st.status_bar, .StatusBar, seen)
+            check("Лента", 172.0, 1, 2, st.toolbar, .Toolbar, seen)
+        ]
+        .Input => {
+            let way = match st.enter { 0 => "вниз", 1 => "вправо", 2 => "вверх", 3 => "влево", _ => "на месте" }
+            [
+                word("Ход после Enter", "Enter: $way", 172.0, 0, 0, false, .Set { what: .EnterDir, seen })
+                check("Автосохранение", 172.0, 0, 1, st.autosave, .Autosave, seen)
+                check("Автопересчёт", 172.0, 0, 2, st.auto_calc, .AutoCalc, seen)
+            ]
+        }
+        .Updates => {
+            let out: Vec<Ctl> = [
+                word("Проверить обновления", "Проверить обновления", 204.0, 0, 0, false, ribbon_msg(.CheckUpdates, seen))
+                check("Автопроверка", 204.0, 0, 1, st.auto_update, .AutoUpdate, seen)
+            ]
+            if s.newer {
+                out.push(word("Скачать новую версию", "Скачать новую версию", 204.0, 0, 2, false, ribbon_msg(.OpenReleases, seen)))
+            } else {
+                let told = if s.update_note.is_empty() { "Версия $VERSION" } else { s.update_note.clone() }
+                out.push(Ctl { name: "Состояние обновлений", text: move told, face: .Note, w: 204.0, line: 2 })
+            }
+            move out
+        }
+        .Files => [
+            keyed(tall(.NewFile, "Новый", "Новый", 76.0, 0, ribbon_msg(.New, seen)), "Ctrl+N")
+            keyed(tall(.OpenFile, "Открыть", "Открыть", 76.0, 1, ribbon_msg(.Open, seen)), "Ctrl+O")
+            keyed(tall(.Save, "Сохранить", "Сохранить", 86.0, 2, ribbon_msg(.Save, seen)), "Ctrl+S")
+            keyed(tall(.SaveCopy, "Сохранить как", "Сохранить как", 112.0, 3, ribbon_msg(.SaveAs, seen)), "F12")
+        ]
+    }
+}
+
+fn quick_ctls(seen: Seen) -> Vec<Ctl> {
+    [
+        keyed(glyph(.Save, "Сохранить файл", 0, 0, false, ribbon_msg(.Save, seen)), "Ctrl+S")
+        keyed(glyph(.Undo, "Отменить", 0, 0, false, ribbon_msg(.Undo, seen)), "Ctrl+Z")
+        keyed(glyph(.Redo, "Вернуть", 0, 0, false, ribbon_msg(.Redo, seen)), "Ctrl+Y")
+    ]
+}
+
+fn tab_ctls(s: State, seen: Seen) -> Vec<Ctl> {
+    let home = s.panel != .File && s.panel != .Options
+    [
+        word("Вкладка Файл", "Файл", item_width("Файл") + 6.0, 0, 0, s.panel == .File, ribbon_msg(.FileTab, seen))
+        word("Вкладка Главная", "Главная", item_width("Главная") + 6.0, 0, 0, home, ribbon_msg(.HomeTab, seen))
+        keyed(word("Вкладка Вид", "Вид", item_width("Вид") + 6.0, 0, 0, s.panel == .Options, ribbon_msg(.Options, seen)), "F10")
+    ]
+}
+
+/// What the menu under «Формат» offers: only what the ribbon has no button for.
+fn menu_ctls(seen: Seen) -> Vec<Ctl> {
+    [
+        word("Общий", "Общий", MENU_W - 8.0, 0, 0, false, ribbon_msg(.General, seen))
+        word("Число 0,00", "Число 0,00", MENU_W - 8.0, 0, 1, false, ribbon_msg(.Number, seen))
+        word("Научный 1E+0", "Научный 1E+0", MENU_W - 8.0, 0, 2, false, ribbon_msg(.Science, seen))
+        word("Вставить столбцы", "Вставить столбцы", MENU_W - 8.0, 0, 3, false, ribbon_msg(.InsertCols, seen))
+        word("Удалить столбцы", "Удалить столбцы", MENU_W - 8.0, 0, 4, false, ribbon_msg(.RemoveCols, seen))
+        word("Шире", "Шире", MENU_W - 8.0, 0, 5, false, ribbon_msg(.Wider, seen))
+        word("Уже", "Уже", MENU_W - 8.0, 0, 6, false, ribbon_msg(.Narrower, seen))
+        word("Переименовать лист", "Переименовать лист", MENU_W - 8.0, 0, 7, false, ribbon_msg(.RenameSheet, seen))
+        word("Удалить лист", "Удалить лист", MENU_W - 8.0, 0, 8, false, ribbon_msg(.RemoveSheet, seen))
+    ]
+}
+
+/// Everything the keyboard can reach, in the order it walks. An open menu holds the keyboard.
+pub fn ribbon_stops(s: State, seen: Seen) -> Vec<Ctl> {
+    if s.panel == .Format { return menu_ctls(seen) }
+    let all: Vec<Vec<Ctl>> = [tab_ctls(s, seen), quick_ctls(seen)]
+    let groups = tab_groups(s.panel)
+    for i in 0..groups.len() { all.push(group_ctls(s, groups[i], seen)) }
+    let out: Vec<Ctl> = []
+    for list in all {
+        for c in list {
+            if c.msg is .Some(_) { out.push(c.clone()) }
+        }
+    }
+    move out
+}
+
+/// What the tooltip and the status line say about a button.
+pub fn Ctl.hint(c: Ctl) -> str {
+    if c.keys.is_empty() { c.name.clone() } else { "${c.name} — ${c.keys}" }
+}
+
+/// What every button of the ribbon is drawn with.
+@derive(Copy)
+struct Kit {
+    p: Palette
+    plain: ui.StyleId
+    held: ui.StyleId
+    ring: ui.StyleId
+    tip: ui.StyleId
+    text: ui.StyleId
+    bold: ui.StyleId
+    caption: ui.StyleId
+}
+
+fn kit(mut v: ui.View<Msg>, p: Palette, dark: bool) -> Kit {
+    let on: u32 = if dark { 0x1F6B45 } else { 0xB5E2C8 }
+    let plain = v.style(ui.Style { bg: .Some(rgb(p.panel)), hover_bg: .Some(rgb(p.picked)), radius: 4.0 })
+    let held = v.style(ui.Style { bg: .Some(rgb(on)), hover_bg: .Some(rgb(on)), border: .Some(rgb(p.accent)), border_w: 1.0, radius: 4.0 })
+    // The keyboard's place: a thick frame in the colour of the text.
+    let ring = v.style(ui.Style { bg: .Some(rgb(p.picked)), hover_bg: .Some(rgb(p.picked)), border: .Some(rgb(p.ink)), border_w: 2.0, radius: 4.0 })
+    let tip = v.style(ui.Style { bg: .Some(rgb(p.bg)), color: .Some(rgb(p.ink)), border: .Some(rgb(p.dim)), border_w: 1.0, radius: 4.0, overlay: true, blocks_input: false })
+    let text = text_look(mut v, p.ink, ui.Font.sized(13.0, ui.FACE_REGULAR))
+    let bold = text_look(mut v, p.ink, ui.Font.sized(14.0, ui.FACE_BOLD))
+    let caption = text_look(mut v, p.dim, ui.Font.sized(11.0, ui.FACE_REGULAR))
+    Kit { p, plain, held, ring, tip, text, bold, caption }
+}
+
+fn face_height(face: Face) -> f32 {
+    match face {
+        .Tall(_) => GROUP_H
+        _ => SMALL_H
+    }
+}
+
+/// Draws one button. `focused` is the keyboard's place; `leftward` hangs the tooltip to the left,
+/// for buttons near the right edge.
+fn button(s: State, mut v: ui.View<Msg>, k: Kit, list: Vec<Ctl>, i: u64, leftward: bool) {
+    let face = list[i].face
+    let w = list[i].w
+    let h = face_height(face)
+    let name = list[i].name.clone()
+    let text = list[i].text.clone()
+    let on = list[i].on
+    if face is .Note {
+        v.col(name, ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+            v.label_styled(text, k.caption)
+        }
+        return
+    }
+    let msg = list[i].msg.clone()
+    let focused = s.nav_name == name
+    let held = on && !(face is .Check) && !(face is .Radio)
+    let look = if focused { k.ring } else if held { k.held } else { k.plain }
+    let tip = list[i].hint()
+    v.stack(name, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        // The pointer is over this button when it is over anything inside this box.
+        let here = v.scope_id()
+        let b = ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 4.0, align: .Center, justify: .Center, style: look }
+        match face {
+            .Tall(icon) => v.col("b", b) { mut v =>
+                draw_icon(mut v, icon, 30.0, k.p.ink, k.p.accent)
+                v.label_styled(text, k.text)
+            }
+            .Side(icon) => v.row("b", ui.Box { justify: .Start, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0), ..b }) { mut v =>
+                draw_icon(mut v, icon, 16.0, k.p.ink, k.p.accent)
+                v.label_styled(text, k.text)
+            }
+            .Glyph(icon) => v.col("b", b) { mut v => draw_icon(mut v, icon, 16.0, k.p.ink, k.p.accent) }
+            .Check => v.row("b", ui.Box { justify: .Start, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0), ..b }) { mut v =>
+                draw_icon(mut v, if on { .Checked } else { .Unchecked }, 14.0, k.p.ink, k.p.accent)
+                v.label_styled(text, k.text)
+            }
+            .Radio => v.row("b", ui.Box { justify: .Start, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0), ..b }) { mut v =>
+                draw_icon(mut v, if on { .Chosen } else { .Unchosen }, 14.0, k.p.ink, k.p.accent)
+                v.label_styled(text, k.text)
+            }
+            .Strong => v.col("b", b) { mut v => v.label_styled(text, k.bold) }
+            .Word | .Note => v.col("b", b) { mut v => v.label_styled(text, k.text) }
+        }
+        if msg is .Some(msg) { v.on_click(msg) }
+        v.describe_label(name)
+        if face is .Check { v.describe_switch(on) }
+        if face is .Radio { v.describe_radio(on) }
+        if focused { v.request_a11y_focus(s.nav_seq) }
+        // A button that shows its whole name needs a tooltip only for its keys.
+        let worth = text != name || !list[i].keys.is_empty()
+        if worth && (focused || v.hover_within(here)) {
+            let wide = item_width(tip)
+            v.col("tip", ui.Box { w: .Fixed(if leftward { w } else { wide }), h: .Fixed(h + TIP_H + 2.0), gap: 2.0, align: if leftward { .End } else { .Start } }) { mut v =>
+                v.spacer("above", .Fixed(1.0), .Fixed(h))
+                v.col("bubble", ui.Box { w: .Fixed(wide), h: .Fixed(TIP_H), align: .Center, justify: .Center, style: k.tip }) { mut v =>
+                    v.label_styled(tip, k.text)
+                }
+            }
+        }
+    }
+}
+
+fn tabs_line(s: State, mut v: ui.View<Msg>, k: Kit, seen: Seen) {
+    let bar = flat(mut v, k.p.bg, k.p.ink)
+    let quick = quick_ctls(seen)
+    let tabs = tab_ctls(s, seen)
+    v.row("ribbon-tabs", ui.Box { h: .Fixed(TAB_H), gap: 2.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: bar }) { mut v =>
+        let quiet = v.style(ui.Style { bg: .Some(rgb(k.p.bg)), hover_bg: .Some(rgb(k.p.picked)), radius: 4.0 })
+        let q = Kit { plain: quiet, ..k }
+        for i in 0..quick.len() { button(s, mut v, q, quick, i, false) }
+        v.spacer("gap", .Fixed(12.0), .Hug)
+        for i in 0..tabs.len() { tab(s, mut v, k, tabs, i) }
+    }
+}
+
+/// A tab is its name with a green line under the chosen one.
+fn tab(s: State, mut v: ui.View<Msg>, k: Kit, list: Vec<Ctl>, i: u64) {
+    let on = list[i].on
+    let name = list[i].name.clone()
+    let focused = s.nav_name == name
+    let rest = v.style(ui.Style { bg: .Some(rgb(if on { k.p.panel } else { k.p.bg })), hover_bg: .Some(rgb(k.p.picked)), radius: 4.0 })
+    let look = if focused { k.ring } else { rest }
+    v.col(name, ui.Box { w: .Fixed(list[i].w), h: .Fixed(TAB_H - 2.0), gap: 3.0, align: .Center, justify: .Center, style: look }) { mut v =>
+        v.label_styled(list[i].text.clone(), k.text)
+        let mark = flat(mut v, if on { k.p.accent } else { k.p.bg }, k.p.ink)
+        v.rect("mark", box(24.0, 2.0, mark))
+    }
+    if list[i].msg.clone() is .Some(msg) { v.on_click(msg) }
+    v.describe_label(name)
+    if focused { v.request_a11y_focus(s.nav_seq) }
+}
+
+/// The buttons of one group, set out in its columns and lines.
+fn group_body(s: State, mut v: ui.View<Msg>, k: Kit, list: Vec<Ctl>, leftward: bool) {
+    let cols: u64 = 0
+    for i in 0..list.len() { cols = std.num.max(cols, list[i].col + 1) }
+    for col in 0..cols {
+        let lines: u64 = 0
+        for i in 0..list.len() {
+            if list[i].col == col { lines = std.num.max(lines, list[i].line + 1) }
+        }
+        v.col_ix(col, ui.Box { w: .Hug, h: .Fixed(GROUP_H), justify: if lines == 1 { .Center } else { .Start } }) { mut v =>
+            for line in 0..lines {
+                v.row_ix(line, ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                    for i in 0..list.len() {
+                        if list[i].col == col && list[i].line == line { button(s, mut v, k, list, i, leftward) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn body(s: State, mut v: ui.View<Msg>, k: Kit, bar: ui.StyleId, seen: Seen) {
+    let width = seen.w.to_f32()
+    let groups = tab_groups(s.panel)
+    let rows = group_rows(groups, width)
+    let rule = flat(mut v, k.p.line, k.p.line)
+    for row in 0..ribbon_lines(width) {
+        v.row("ribbon$row", ui.Box { h: .Fixed(BODY_H), gap: GAP, pad: ui.Insets.xy(SIDE, 2.0), style: bar }) { mut v =>
+            let x = SIDE
+            for i in 0..groups.len() {
+                if rows[i] != row { continue }
+                let g = groups[i]
+                let list = group_ctls(s, g, seen)
+                let leftward = x + group_width(g) + 120.0 > width
+                x += group_width(g) + GAP * 2.0
+                v.col_ix(i, ui.Box { w: .Fixed(group_width(g) - 1.0), h: .Fixed(BODY_H - 4.0), gap: 2.0, align: .Center }) { mut v =>
+                    v.row("buttons", ui.Box { w: .Hug, h: .Fixed(GROUP_H), gap: 2.0 }) { mut v => group_body(s, mut v, k, list, leftward) }
+                    v.label_styled(group_name(g), k.caption)
+                }
+                // The line between groups.
+                v.rect("rule$i", box(1.0, BODY_H - 12.0, rule))
+            }
+        }
+    }
+}
+
+pub fn ribbon(s: State, mut v: ui.View<Msg>, p: Palette, seen: Seen) {
+    let k = kit(mut v, p, s.settings.dark)
+    let bar = flat(mut v, p.panel, p.ink)
+    tabs_line(s, mut v, k, seen)
+    body(s, mut v, k, bar, seen)
+}
+
+/// Where the menu hangs: under the «Ячейки» group, kept inside the window.
+fn menu_place(width: f32) -> (f32, f32) {
+    let groups = home_groups()
+    let rows = group_rows(groups, width)
+    let x = SIDE
+    let row: u64 = 0
+    for i in 0..groups.len() {
+        if rows[i] != row {
+            row = rows[i]
+            x = SIDE
+        }
+        if groups[i] is .Cells { break }
+        x += group_width(groups[i]) + GAP * 2.0
+    }
+    (std.f32.max(0.0, std.f32.min(x, width - MENU_W - SIDE)), TAB_H + BODY_H * row.to_f32() + GROUP_H + 4.0)
+}
+
+/// The menu of «Формат», drawn over the sheet.
+pub fn format_menu(s: State, mut v: ui.View<Msg>, p: Palette, seen: Seen) {
+    let k = kit(mut v, p, s.settings.dark)
+    let list = menu_ctls(seen)
+    let (x, y) = menu_place(seen.w.to_f32())
+    let high = MENU_LINE * list.len().to_f32() + 8.0
+    let sheet = v.style(ui.Style { bg: .Some(rgb(p.panel)), color: .Some(rgb(p.ink)), border: .Some(rgb(p.dim)), border_w: 1.0, radius: 6.0, overlay: true, blocks_input: false })
+    v.col("menu-at", ui.Box { w: .Fixed(x + MENU_W), h: .Fixed(y + high) }) { mut v =>
+        v.spacer("above", .Fixed(1.0), .Fixed(y))
+        v.row("menu-line", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            v.spacer("left", .Fixed(x), .Fixed(1.0))
+            v.col("menu", ui.Box { w: .Fixed(MENU_W), h: .Fixed(high), align: .Center, justify: .Center, style: sheet }) { mut v =>
+                for i in 0..list.len() {
+                    let name = list[i].name.clone()
+                    let focused = s.nav_name == name
+                    v.row(name, ui.Box { w: .Fixed(MENU_W - 8.0), h: .Fixed(MENU_LINE), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: if focused { k.ring } else { k.plain } }) { mut v =>
+                        v.label_styled(name, k.text)
+                    }
+                    if list[i].msg.clone() is .Some(msg) { v.on_click(msg) }
+                    v.describe_label(name)
+                    if focused { v.request_a11y_focus(s.nav_seq) }
+                }
+            }
+        }
+    }
+}

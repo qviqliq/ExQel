@@ -1,0 +1,330 @@
+namespace exqel
+
+// Bytes as the binary Excel formats want them, and formulas turned into their tokens: the other
+// direction of ptg.blood.
+
+/// Appends the lowest `n` bytes of `v`, little end first.
+pub fn le(mut out: Vec<u8>, v: u64, n: u64) {
+    let x = v
+    for _ in 0..n {
+        out.push((x & 0xFF).to_u8())
+        x = x >> 8
+    }
+}
+
+pub fn le_f64(mut out: Vec<u8>, x: f64) { le(mut out, std.f64.to_bits(x), 8) }
+
+pub fn append(mut out: Vec<u8>, data: [u8]) {
+    for i in 0..data.len() { out.push(data[i]) }
+}
+
+/// The UTF-16 code units of a text.
+pub fn utf16_units(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for ch in text.chars() {
+        let u: u32 = ch
+        let n = u.to_u64()
+        if n >= 0x10000 {
+            out.push(0xD800 + (n - 0x10000) / 1024)
+            out.push(0xDC00 + (n - 0x10000) % 1024)
+        } else {
+            out.push(n)
+        }
+    }
+    move out
+}
+
+/// A length in `width` bytes and the units; `flags` puts BIFF8's flags byte between them.
+pub fn counted_text(mut out: Vec<u8>, text: str, width: u64, flags: bool) {
+    let units = utf16_units(text)
+    le(mut out, units.len(), width)
+    if flags { out.push(1) }
+    for u in units { le(mut out, u, 2) }
+}
+
+pub fn error_code(f: Fault) -> u64 {
+    match f {
+        .Div0 => 0x07
+        .Value => 0x0F
+        .Ref => 0x17
+        .Cycle => 0x17
+        .Name => 0x1D
+        .Syntax => 0x1D
+        .Num => 0x24
+    }
+}
+
+struct Maker {
+    p: Parser
+    out: Vec<u8>
+    wide: bool
+    ok: bool = true
+    nesting: u64 = 0
+}
+
+fn Maker.fail(mut m: Maker) {
+    m.ok = false
+    m.p.at = m.p.src.len()
+}
+
+/// The tokens of `formula` (without `=`, English names, commas between arguments). `.None` when
+/// it uses something the binary formats cannot be given: the cell then keeps its value only.
+pub fn formula_tokens(formula: str, b: Book, wide: bool) -> Option<Vec<u8>> {
+    let m = Maker { p: Parser { src: formula.clone(), at: 0 }, out: [], wide }
+    comparing(mut m, b)
+    m.p.skip()
+    if !m.ok || m.p.at < m.p.src.len() { return .None }
+    let out: Vec<u8> = []
+    append(mut out, m.out.view_of())
+    .Some(move out)
+}
+
+fn comparing(mut m: Maker, b: Book) {
+    m.nesting += 1
+    if m.nesting > 60 {
+        m.fail()
+        return
+    }
+    concatenation(mut m, b)
+    m.p.skip()
+    let less = m.p.eat('<')
+    let more = m.p.eat('>')
+    let same = m.p.eat('=')
+    if less || more || same {
+        concatenation(mut m, b)
+        let token: u8 = if less && more { 0x0E } else if less && same { 0x0A } else if less { 0x09 } else if more && same { 0x0C } else if more { 0x0D } else { 0x0B }
+        m.out.push(token)
+    }
+    m.nesting -= 1
+}
+
+fn concatenation(mut m: Maker, b: Book) {
+    addition(mut m, b)
+    while m.p.eat('&') {
+        addition(mut m, b)
+        m.out.push(0x08)
+    }
+}
+
+fn addition(mut m: Maker, b: Book) {
+    product(mut m, b)
+    loop {
+        m.p.skip()
+        let op = m.p.peek()
+        if op != '+' && op != '-' { break }
+        m.p.at += 1
+        product(mut m, b)
+        m.out.push(if op == '+' { 0x03 } else { 0x04 })
+    }
+}
+
+fn product(mut m: Maker, b: Book) {
+    raised(mut m, b)
+    loop {
+        m.p.skip()
+        let op = m.p.peek()
+        if op != '*' && op != '/' { break }
+        m.p.at += 1
+        raised(mut m, b)
+        m.out.push(if op == '*' { 0x05 } else { 0x06 })
+    }
+}
+
+fn raised(mut m: Maker, b: Book) {
+    unary(mut m, b)
+    while m.p.eat('^') {
+        unary(mut m, b)
+        m.out.push(0x07)
+    }
+}
+
+fn unary(mut m: Maker, b: Book) {
+    if m.p.eat('-') {
+        unary(mut m, b)
+        m.out.push(0x13)
+        return
+    }
+    if m.p.eat('+') {
+        unary(mut m, b)
+        m.out.push(0x12)
+        return
+    }
+    operand(mut m, b, false)
+    while m.p.eat('%') { m.out.push(0x14) }
+}
+
+/// One corner of a reference as it was written: row, column and the two "relative" bits.
+fn corner(mut m: Maker) -> Option<(u64, u64, u64)> {
+    m.p.skip()
+    let from = m.p.at
+    let at = read_ref(mut m.p)?
+    let word = m.p.src[from..m.p.at].clone()
+    let row_fixed = false
+    for i in 1..word.len() {
+        if word.byte(i) == '$' { row_fixed = true }
+    }
+    let flags: u64 = (if word.byte(0) == '$' { 0 } else { 0x4000 }) | (if row_fixed { 0 } else { 0x8000 })
+    if !m.wide && (at.0 >= 65536 || at.1 >= 256) { return .None }
+    .Some((at.0, at.1, flags))
+}
+
+/// A reference or a block, with or without a sheet name. `as_value` picks the operand class.
+fn reference(mut m: Maker, b: Book, by_reference: bool) -> bool {
+    let from = m.p.at
+    let sheet: Option<u64> = .None
+    match sheet_prefix(mut m.p, b) {
+        .Other(tab) => { sheet = .Some(tab) }
+        .Unknown => {
+            m.fail()
+            return true
+        }
+        .Same => {}
+    }
+    let .Some(first) = corner(mut m) else {
+        m.p.at = from
+        return false
+    }
+    let row_width: u64 = if m.wide { 4 } else { 2 }
+    let last: Option<(u64, u64, u64)> = .None
+    if m.p.eat(':') {
+        last = corner(mut m)
+        if last is .None {
+            m.fail()
+            return true
+        }
+    }
+    let area = last is .Some(_)
+    let base: u8 = if sheet is .Some(_) { if area { 0x3B } else { 0x3A } } else if area { 0x25 } else { 0x24 }
+    m.out.push(if by_reference || area { base } else { base + 0x20 })
+    if sheet is .Some(tab) { le(mut m.out, tab, 2) }
+    if last is .Some(end) {
+        le(mut m.out, first.0, row_width)
+        le(mut m.out, end.0, row_width)
+        le(mut m.out, first.1 | first.2, 2)
+        le(mut m.out, end.1 | end.2, 2)
+    } else {
+        le(mut m.out, first.0, row_width)
+        le(mut m.out, first.1 | first.2, 2)
+    }
+    true
+}
+
+fn number_token(mut m: Maker, x: f64) {
+    if x >= 0.0 && x <= 65535.0 && std.f64.floor(x) == x {
+        m.out.push(0x1E)
+        le(mut m.out, x.to_u64(), 2)
+    } else {
+        m.out.push(0x1F)
+        le_f64(mut m.out, x)
+    }
+}
+
+fn operand(mut m: Maker, b: Book, argument: bool) {
+    m.p.skip()
+    let ch = m.p.peek()
+    if ch == '(' {
+        m.p.at += 1
+        comparing(mut m, b)
+        if !m.p.eat(')') { m.fail() }
+        m.out.push(0x15)
+        return
+    }
+    if ch == '"' {
+        let value = quoted(mut m.p)
+        if value is .Text(t) && utf16_units(t).len() <= 255 {
+            m.out.push(0x17)
+            counted_text(mut m.out, t, if m.wide { 2 } else { 1 }, !m.wide)
+        } else {
+            m.fail()
+        }
+        return
+    }
+    if is_digit(ch) || ch == '.' {
+        let from = m.p.at
+        while is_digit(m.p.peek()) || m.p.peek() == '.' { m.p.at += 1 }
+        match (try std.num.parse_f64(m.p.src[from..m.p.at])).ok() {
+            .Some(x) => number_token(mut m, x)
+            .None => m.fail()
+        }
+        return
+    }
+    if !is_letter(ch) && ch != '$' && ch != '\'' {
+        m.fail()
+        return
+    }
+    if reference(mut m, b, argument) { return }
+    let from = m.p.at
+    while is_letter(m.p.peek()) || is_digit(m.p.peek()) || m.p.peek() == '.' || m.p.peek() == '_' { m.p.at += 1 }
+    let name = upper(m.p.src[from..m.p.at])
+    if m.p.eat('(') {
+        function(mut m, b, name)
+    } else if name == "TRUE" || name == "FALSE" {
+        m.out.push(0x1D)
+        m.out.push(if name == "TRUE" { 1 } else { 0 })
+    } else {
+        m.fail()
+    }
+}
+
+/// Functions that take blocks of cells rather than single values.
+fn takes_blocks(name: str) -> bool {
+    name == "SUM" || name == "AVERAGE" || name == "MIN" || name == "MAX" || name == "COUNT" || name == "COUNTA"
+        || name == "COUNTBLANK" || name == "COUNTIF" || name == "SUMIF" || name == "AND" || name == "OR"
+        || name == "INDEX" || name == "MATCH" || name == "LOOKUP" || name == "VLOOKUP" || name == "HLOOKUP"
+        || name == "ROW" || name == "COLUMN"
+}
+
+fn function(mut m: Maker, b: Book, name: str) {
+    let id: u64 = 0
+    let fixed_count: u64 = 0
+    let found = false
+    for i in 0..348u64 {
+        let (known, count) = function_of(i)
+        if known == name {
+            id = i
+            fixed_count = count
+            found = true
+        }
+    }
+    if !found {
+        m.fail()
+        return
+    }
+    let count: u64 = 0
+    if !m.p.eat(')') {
+        loop {
+            argument(mut m, b, takes_blocks(name))
+            count += 1
+            if m.p.eat(',') { continue }
+            if !m.p.eat(')') { m.fail() }
+            break
+        }
+    }
+    if fixed_count == 255 {
+        if count > 30 { m.fail() }
+        m.out.push(0x42)
+        m.out.push((count & 0x7F).to_u8())
+    } else {
+        if count != fixed_count { m.fail() }
+        m.out.push(0x41)
+    }
+    le(mut m.out, id, 2)
+}
+
+/// A whole argument that is only a reference keeps the class its function expects.
+fn argument(mut m: Maker, b: Book, blocks: bool) {
+    let from = m.p.at
+    let mark = m.out.len()
+    if blocks {
+        if reference(mut m, b, true) {
+            m.p.skip()
+            if m.p.peek() == ',' || m.p.peek() == ')' { return }
+            // Part of a longer expression: read it again as one.
+            m.p.at = from
+            while m.out.len() > mark { let _ = (try m.out.pop()).ok() }
+        } else {
+            m.p.at = from
+        }
+    }
+    comparing(mut m, b)
+}

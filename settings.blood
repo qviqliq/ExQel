@@ -20,6 +20,7 @@ pub struct Settings {
     pub autosave: bool = true
     pub show_formulas: bool = false
     pub auto_calc: bool = true
+    pub auto_update: bool = true
 }
 
 @derive(Copy, Eq)
@@ -36,6 +37,9 @@ pub enum Option_ {
     Autosave
     ShowFormulas
     AutoCalc
+    DarkTheme
+    LightTheme
+    AutoUpdate
 }
 
 pub fn Settings.change(mut s: Settings, what: Option_) {
@@ -52,11 +56,14 @@ pub fn Settings.change(mut s: Settings, what: Option_) {
         .Autosave => s.autosave = !s.autosave
         .ShowFormulas => s.show_formulas = !s.show_formulas
         .AutoCalc => s.auto_calc = !s.auto_calc
+        .DarkTheme => s.dark = true
+        .LightTheme => s.dark = false
+        .AutoUpdate => s.auto_update = !s.auto_update
     }
 }
 
 pub fn Settings.to_text(s: Settings) -> str {
-    "dark=${flag(s.dark)}\nzoom=${s.zoom}\ngrid=${flag(s.grid)}\nheadings=${flag(s.headings)}\nformula_bar=${flag(s.formula_bar)}\nstatus_bar=${flag(s.status_bar)}\ntoolbar=${flag(s.toolbar)}\nenter=${s.enter}\nautosave=${flag(s.autosave)}\nshow_formulas=${flag(s.show_formulas)}\nauto_calc=${flag(s.auto_calc)}\n"
+    "dark=${flag(s.dark)}\nzoom=${s.zoom}\ngrid=${flag(s.grid)}\nheadings=${flag(s.headings)}\nformula_bar=${flag(s.formula_bar)}\nstatus_bar=${flag(s.status_bar)}\ntoolbar=${flag(s.toolbar)}\nenter=${s.enter}\nautosave=${flag(s.autosave)}\nshow_formulas=${flag(s.show_formulas)}\nauto_calc=${flag(s.auto_calc)}\nauto_update=${flag(s.auto_update)}\n"
 }
 
 fn flag(b: bool) -> u32 { if b { 1 } else { 0 } }
@@ -83,6 +90,7 @@ pub fn Settings.parse(text: str) -> Settings {
             "autosave" => s.autosave = on
             "show_formulas" => s.show_formulas = on
             "auto_calc" => s.auto_calc = on
+            "auto_update" => s.auto_update = on
             _ => {}
         }
     }

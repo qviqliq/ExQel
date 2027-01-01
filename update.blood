@@ -69,6 +69,12 @@ pub enum Cmd {
     AddSheet
     RemoveSheet
     RenameSheet
+    SaveAndClose
+    DiscardAndClose
+    FileTab
+    HomeTab
+    CheckUpdates
+    OpenReleases
 }
 
 @derive(Copy, Eq)
@@ -99,6 +105,10 @@ pub enum Effect {
     SaveSettings
     StampDate
     StampTime
+    SaveAndQuit
+    DiscardAndQuit
+    CheckUpdates
+    OpenReleases
     Quit
 }
 
@@ -696,8 +706,13 @@ fn State.confirmed(mut s: State, cmd: Cmd) -> bool {
     false
 }
 
+/// A command chosen on the File tab goes back to the sheet's own tab.
+fn State.leave_file_tab(mut s: State) {
+    if s.panel == .File { s.panel = .Closed }
+}
+
 fn command(mut s: State, cmd: Cmd, seen: Seen) -> Effect {
-    if cmd != .New && cmd != .Open && cmd != .RemoveSheet { s.armed = .None }
+    if cmd != .New && cmd != .Open && cmd != .RemoveSheet && cmd != .FileTab { s.armed = .None }
     // Commands that work on the cells first take in what is being typed.
     match cmd {
         .Edit | .Delete | .Backspace | .Escape | .Enter | .EnterBack | .FillSelection
@@ -706,6 +721,7 @@ fn command(mut s: State, cmd: Cmd, seen: Seen) -> Effect {
     }
     match cmd {
         .Save => {
+            s.leave_file_tab()
             // Writing over another program's file would lose what ExQel did not read.
             if s.foreign {
                 s.note = "Файл другой программы: сохраните под новым именем, чтобы не потерять оригинал"
@@ -713,17 +729,36 @@ fn command(mut s: State, cmd: Cmd, seen: Seen) -> Effect {
             }
             return .Save
         }
-        .SaveAs => return .AskSaveAs
+        .SaveAs => {
+            s.leave_file_tab()
+            return .AskSaveAs
+        }
+        .FileTab => s.open_panel(.File)
+        .HomeTab => s.open_panel(.Closed)
+        .CheckUpdates => return .CheckUpdates
+        .OpenReleases => return .OpenReleases
         .Open => {
-            if s.confirmed(cmd) { return .AskOpen }
+            if s.confirmed(cmd) {
+                s.leave_file_tab()
+                return .AskOpen
+            }
         }
         .New => {
             if s.confirmed(cmd) {
+                s.leave_file_tab()
                 s.load(Book.new())
                 s.path = "table.exqel"
             }
         }
-        .Close => return .Quit
+        .Close => {
+            if !s.dirty() { return .Quit }
+            s.open_panel(.Leaving)
+        }
+        .SaveAndClose => {
+            s.panel = .Closed
+            return .SaveAndQuit
+        }
+        .DiscardAndClose => return .DiscardAndQuit
         .Undo => s.undo_step()
         .Redo => s.redo_step()
         .CopyCells => {
@@ -891,7 +926,7 @@ fn State.typed(mut s: State, ch: u32, seen: Seen) {
     s.armed = .None
     let text = std.text.from_scalar(ch)
     if s.panel != .Closed {
-        if s.panel == .Options || s.panel == .Format { return }
+        if s.panel == .Options || s.panel == .Format || s.panel == .Leaving || s.panel == .File { return }
         if s.on_other { s.other.push(text) } else { s.query.push(text) }
         return
     }
@@ -905,6 +940,17 @@ fn State.typed(mut s: State, ch: u32, seen: Seen) {
 /// Applies a message and says what has to happen outside the window.
 pub fn update(mut s: State, msg: Msg) -> Effect {
     s.note = ""
+    if msg is .Key { key, shift, seen, .. } {
+        if s.ribbon_key(key, shift, seen) is .Some(effect) { return effect }
+    } else if !(msg is .Scroll { .. }) {
+        // The mouse takes over from the keyboard, and a click away from the menu closes it.
+        s.leave_ribbon()
+        if s.panel == .Format && (msg is .Click { .. } || msg is .Heading { .. } || msg is .Sheet { .. }) { s.panel = .Closed }
+    }
+    apply_msg(mut s, msg)
+}
+
+fn apply_msg(mut s: State, msg: Msg) -> Effect {
     match msg {
         .Key { key, cmd, shift, alt, seen } => return press(mut s, key, cmd, shift, alt, seen)
         .Click { r, c, extend, edit, seen } => {

@@ -1,0 +1,86 @@
+namespace exqel
+
+// The ribbon from the keyboard: F6 steps in, arrows and Tab walk, Enter presses, Escape leaves.
+
+/// Puts the keyboard on stop `at`, counted round the list.
+fn State.point(mut s: State, at: u64, seen: Seen) {
+    let stops = ribbon_stops(s, seen)
+    if stops.is_empty() { return }
+    let i = at % stops.len()
+    s.nav = i
+    s.nav_name = stops[i].name.clone()
+    s.note = stops[i].hint()
+    s.nav_seq += 1
+}
+
+pub fn State.leave_ribbon(mut s: State) {
+    s.nav_name = ""
+    s.nav = 0
+}
+
+/// Takes the key if it belongs to the ribbon; `.None` leaves it to the sheet.
+fn State.ribbon_key(mut s: State, key: ui.KeyIn, shift: bool, seen: Seen) -> Option<Effect> {
+    if key is .F { n } && n == 6 {
+        if !s.settings.toolbar {
+            s.note = "Лента скрыта"
+        } else if s.nav_name.is_empty() {
+            s.commit()
+            s.point(0, seen)
+        } else {
+            s.leave_ribbon()
+        }
+        return .Some(.Nothing)
+    }
+    if s.nav_name.is_empty() { return .None }
+    let count = ribbon_stops(s, seen).len()
+    if count == 0 { return .None }
+    let at = s.nav
+    let next = (at + 1) % count
+    let back = (at + count - 1) % count
+    match key {
+        .Right | .Down => s.point(next, seen)
+        .Left | .Up => s.point(back, seen)
+        .Tab => s.point(if shift { back } else { next }, seen)
+        .Home => s.point(0, seen)
+        .End => s.point(count - 1, seen)
+        .Escape => {
+            if s.panel == .Format { s.panel = .Closed }
+            s.leave_ribbon()
+        }
+        .Enter | .Space => return .Some(s.press_stop(seen))
+        _ => {
+            s.leave_ribbon()
+            return .None
+        }
+    }
+    .Some(.Nothing)
+}
+
+/// Presses the button under the keyboard.
+fn State.press_stop(mut s: State, seen: Seen) -> Effect {
+    let stops = ribbon_stops(s, seen)
+    let at = s.nav
+    if at >= stops.len() { return .Nothing }
+    let name = stops[at].name.clone()
+    let .Some(msg) = stops[at].msg.clone() else { return .Nothing }
+    // Switches, tabs and the menu keep the keyboard; a command for the sheet gives it back.
+    let stays = match msg {
+        .Set { .. } => true
+        .Do { cmd, .. } => cmd == .FileTab || cmd == .HomeTab || cmd == .Options || cmd == .FormatPanel || cmd == .CheckUpdates
+        _ => false
+    }
+    let menu = s.panel == .Format
+    let effect = apply_msg(mut s, msg)
+    if !stays && !menu {
+        s.leave_ribbon()
+    } else {
+        // The button is found again by its name: the list may have changed under it.
+        let now = ribbon_stops(s, seen)
+        let place: u64 = 0
+        for i in 0..now.len() {
+            if now[i].name == name { place = i }
+        }
+        s.point(place, seen)
+    }
+    effect
+}

@@ -119,6 +119,13 @@ pub fn autosave(mut s: State) needs { std.sys.Fs } {
     }
 }
 
+/// Forgets the unsaved copy: the user chose to close without saving.
+pub fn discard(mut s: State) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(spare_path(s.path)) ?? false) { return }
+    let removed = try std.sys.Fs.remove(spare_path(s.path))
+    if removed.is_err() { s.note = "Не удалось удалить автокопию" }
+}
+
 /// `%APPDATA%` on Windows, the home folder elsewhere.
 pub fn settings_path() -> str needs { std.sys.Env } {
     if std.sys.Env.var("APPDATA") is .Some(dir) { return std.path.join(dir, "exqel.ini") }

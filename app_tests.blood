@@ -332,3 +332,127 @@ test "a file is recognised by what is inside it, whatever its name" {
     let junk: Vec<u8> = [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0]
     assert decode(junk.view_of(), "x.excel") is .None
 }
+
+test "closing asks about unsaved work" {
+    let s = fresh()
+    assert ctrl(mut s, 'w') == .Quit
+    enter(mut s, "1")
+    assert ctrl(mut s, 'w') == .Nothing
+    assert s.panel == .Leaving
+    let _ = tap(mut s, .Escape)
+    assert s.panel == .Closed
+    assert update(mut s, .Do { cmd: .DiscardAndClose, seen: SCREEN }) == .DiscardAndQuit
+    assert update(mut s, .Do { cmd: .SaveAndClose, seen: SCREEN }) == .SaveAndQuit
+}
+
+test "narrow strips wrap and numbers read with a comma" {
+    let rows = wrap_rows([100.0, 100.0, 100.0], 230.0)
+    assert rows[0] == 0 && rows[1] == 0 && rows[2] == 1
+    assert local_number("1250.5", true) == "1250,5"
+    assert local_number("v1.2", false) == "v1.2"
+}
+
+test "binary Excel files are written and read back" {
+    let b = Book.new()
+    b.sheet.set(0, 0, "Чай")
+    b.sheet.set(0, 1, "2,5")
+    b.sheet.set(1, 1, "=СУММ(B1:B1)*2")
+    b.sheet.set(2, 0, "=A1&\"!\"")
+    b.sheet.set(3, 0, "=ROUND(Лист2!A1;1)")
+    b.sheet.set_style(0, 0, BOLD | with_field(with_field(0, FILL, 2), INK, 4))
+    b.sheet.set_style(0, 1, with_field(with_field(with_field(0, FORMAT, F_MONEY), DECIMALS, 2), ALIGN, 2))
+    b.widths[1] = 200
+    let tabs = b.take_tabs()
+    let second = Tab.new("Лист2")
+    second.sheet.set(0, 0, "7")
+    tabs.push(move second)
+    b.set_tabs(move tabs, 0)
+    for ext in ["xls", "xlt", "xla", "xlsb"] {
+        let data = encode(b, "x.$ext") ?? []
+        let back = decode(data.view_of(), "x.$ext") ?? Book.new()
+        assert back.count() == 2 && back.name_of(1) == "Лист2"
+        assert back.sheet.raw(0, 0) == "Чай"
+        assert back.sheet.raw(0, 1) == "2.5"
+        assert back.sheet.raw(1, 1) == "=SUM(B1:B1)*2"
+        assert back.sheet.raw(2, 0) == "=A1&\"!\""
+        assert back.sheet.raw(3, 0) == "=ROUND(Лист2!A1,1)"
+        assert back.sheet.style(0, 0) == b.sheet.style(0, 0)
+        assert back.sheet.style(0, 1) == b.sheet.style(0, 1)
+        assert back.widths[1] == 200
+    }
+}
+
+test "the old format refuses what it cannot hold" {
+    let b = Book.new()
+    b.sheet.set(70_000, 0, "1")
+    assert encode(b, "x.xls") is .None
+    assert encode(b, "x.xlsb") is .Some(_)
+}
+
+test "an Excel 2 sheet is read" {
+    // BOF, NUMBER 5 in A1, LABEL "ok" in B1, EOF.
+    let data: Vec<u8> = [0x09, 0, 4, 0, 2, 0, 0x10, 0,
+        0x03, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x14, 0x40,
+        0x04, 0, 10, 0, 0, 0, 1, 0, 0, 0, 0, 2, 'o', 'k',
+        0x0A, 0, 0, 0]
+    let back = decode(data.view_of(), "x.xls") ?? Book.new()
+    assert back.sheet.raw(0, 0) == "5" && back.sheet.raw(0, 1) == "ok"
+}
+
+test "an update check says what the server answered" {
+    assert newer_than("v0.2.0", "0.1.0") && newer_than("0.10", "0.9.9")
+    assert !newer_than("v0.1.0", "0.1.0") && !newer_than("0.0.9", "0.1.0")
+    assert (release_tag("{\"url\": \"x\", \"tag_name\": \"v0.3.0\"}") ?? "") == "v0.3.0"
+    let s = fresh()
+    s.finish_check("200", "{\"tag_name\":\"v9.0\"}")
+    assert s.newer && s.note == "Доступна новая версия v9.0"
+    s.finish_check("404", "")
+    assert !s.newer && s.update_note == "Опубликованных версий пока нет"
+    s.quiet = true
+    s.note = ""
+    s.finish_check("000", "")
+    assert s.note == ""
+    assert update(mut s, .Do { cmd: .CheckUpdates, seen: SCREEN }) == .CheckUpdates
+    let _ = update(mut s, .Set { what: .LightTheme, seen: SCREEN })
+    assert !s.settings.dark
+    assert !Settings.parse("auto_update=0\n").auto_update
+}
+
+test "the ribbon works from the keyboard" {
+    let s = fresh()
+    let _ = tap(mut s, .F { n: 6 })
+    assert s.nav_name == "Вкладка Файл"
+    let _ = tap(mut s, .Right)
+    let _ = tap(mut s, .Right)
+    let _ = tap(mut s, .Enter)
+    assert s.panel == .Options && s.nav_name == "Вкладка Вид"
+    let stops = ribbon_stops(s, SCREEN)
+    let at: u64 = 0
+    for i in 0..stops.len() {
+        if stops[i].name == "Светлая тема" { at = i }
+    }
+    for _ in 2..at { let _ = tap(mut s, .Right) }
+    assert s.nav_name == "Светлая тема"
+    assert tap(mut s, .Enter) == .SaveSettings
+    assert !s.settings.dark && s.nav_name == "Светлая тема"
+    let _ = tap(mut s, .Escape)
+    assert s.nav_name == "" && s.r == 0
+    let _ = update(mut s, .Do { cmd: .HomeTab, seen: SCREEN })
+    let _ = update(mut s, .Do { cmd: .FormatPanel, seen: SCREEN })
+    assert s.panel == .Format
+    let _ = update(mut s, .Click { r: 1, c: 1, extend: false, edit: false, seen: SCREEN })
+    assert s.panel == .Closed
+}
+
+test "every ribbon button has its own name" {
+    let s = fresh()
+    for panel in 0..3 {
+        if panel == 1 { s.panel = .File }
+        if panel == 2 { s.panel = .Options }
+        let stops = ribbon_stops(s, SCREEN)
+        for i in 0..stops.len() {
+            assert !stops[i].name.is_empty()
+            for j in 0..i { assert stops[i].name != stops[j].name }
+        }
+    }
+}

@@ -17,7 +17,7 @@ pub struct Shown {
 }
 
 @derive(Copy, Eq)
-pub enum Panel { Closed, Find, Replace, Goto, SaveAs, OpenPath, Options, Format, Rename }
+pub enum Panel { Closed, Find, Replace, Goto, SaveAs, OpenPath, Options, Format, Rename, Leaving, File }
 
 pub struct State {
     pub book: Book
@@ -64,6 +64,18 @@ pub struct State {
     pub borrowed: u64 = 0
     /// A command that discards unsaved work waits for a second press.
     pub armed: Option<Cmd> = .None
+    /// An update check is running; `quiet` says it was not asked for.
+    pub checking: bool = false
+    pub quiet: bool = false
+    pub check_until: u64 = 0
+    /// A newer release was found.
+    pub newer: bool = false
+    pub update_note: str = ""
+    /// The ribbon button the keyboard stands on, by name; empty while the keyboard is in the sheet.
+    pub nav_name: str = ""
+    pub nav: u64 = 0
+    /// Bumped on every step, so a screen reader is told each time.
+    pub nav_seq: u64 = 0
 }
 
 pub fn State.new(move path: str, move book: Book, settings: Settings) -> State {

@@ -2,8 +2,24 @@ namespace exqel
 
 fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
+fn ask_save_as(mut s: State) needs { std.sys.Fs, ui.desktop.Host } {
+    let asked: Option<Option<str>> = try ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some("table.exqel"), allowed_extensions: ["exqel", "xlsx", "xlsm", "xltx", "xltm", "xlam", "xlsb", "xls", "xlt", "xla", "csv", "txt", "prn", "ods", "xml", "html", "htm", "mht", "mhtml", "dif", "slk", "dbf", "pdf", "xps"] })
+    match move asked {
+        .Some(chosen) => {
+            if move chosen is .Some(path) {
+                let _ = save(mut s, move path)
+            }
+        }
+        // No system dialog here: ask for the name inside the window.
+        .None => {
+            s.query = ""
+            s.panel = .SaveAs
+        }
+    }
+}
+
 /// Does what `update` asked for. Returns `false` when the window should close.
-pub fn handle(mut s: State, msg: Msg, host: u64, settings_file: str) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+pub fn handle(mut s: State, msg: Msg, host: u64, settings_file: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
     let before = s.rev
     let effect = update(mut s, msg)
     match effect {
@@ -15,20 +31,15 @@ pub fn handle(mut s: State, msg: Msg, host: u64, settings_file: str) -> bool nee
             let _ = save(mut s, s.query.clone())
         }
         .OpenFrom => open(mut s, s.query.clone())
-        .AskSaveAs => {
-            let asked: Option<Option<str>> = try ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some("table.exqel"), allowed_extensions: ["exqel", "xlsx", "xlsm", "xltx", "xltm", "xlam", "csv", "txt", "prn", "ods", "xml", "html", "htm", "mht", "mhtml", "dif", "slk", "dbf", "pdf", "xps"] })
-            match move asked {
-                .Some(chosen) => {
-                    if move chosen is .Some(path) {
-                        let _ = save(mut s, move path)
-                    }
-                }
-                // No system dialog here: ask for the name inside the window.
-                .None => {
-                    s.query = ""
-                    s.panel = .SaveAs
-                }
-            }
+        .AskSaveAs => ask_save_as(mut s)
+        .SaveAndQuit => {
+            if s.foreign { ask_save_as(mut s) } else { let _ = save(mut s, s.path.clone()) }
+            // A refused or failed save keeps the window open with the work in it.
+            if !s.dirty() { return false }
+        }
+        .DiscardAndQuit => {
+            discard(mut s)
+            return false
         }
         .AskOpen => {
             // No filter: a table is recognised by its content, whatever the name.
@@ -62,6 +73,10 @@ pub fn handle(mut s: State, msg: Msg, host: u64, settings_file: str) -> bool nee
                 })
                 .None => s.note = "Не удалось узнать время"
             }
+        }
+        .CheckUpdates => start_check(mut s, false)
+        .OpenReleases => {
+            if !open_page(RELEASES) { s.note = "Не удалось открыть браузер" }
         }
         .Quit => {
             autosave(mut s)
@@ -109,15 +124,35 @@ pub fn main() -> u8 {
                 return 1
             }
         }
-        let sh = ui.Window.open(1180.0, 720.0, "ExQel", if state.settings.dark { .Dark } else { .Light }, ui.SurfaceMode.Standard {})
-        if !sh.is_open() { return 2 }
-        defer sh.close()
-        let host = sh.core.host_handle()
-        let scene = ui.Scene.new<Msg>(1180.0, 720.0)
-        sh.run_with(mut scene, mut state, 16, draw, { mut s, move msg, move cmds =>
-            if !handle(mut s, msg, host, settings_file) { cmds.quit() }
-            move cmds
-        })
+        // `ui.app.Runner` hands the close button to the program, so unsaved work is asked about.
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let spec = ui.app.WindowSpec.standard(1180.0, 720.0)
+        if !state.settings.dark { spec.theme = .Light }
+        let on_close: Msg = .Do { cmd: .Close, seen: Seen { w: 1180, h: 720 } }
+        let host: u64 = 0
+        let opened = false
+        if state.settings.auto_update { start_check(mut state, true) }
+        while r.next(
+            mut state,
+            { s, mut sh => {
+                sh.window_with(ui.app.MAIN, "ExQel", spec)
+                sh.on_close(on_close)
+            } },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds =>
+                if !handle(mut s, msg, host, settings_file) { cmds.quit() }
+            },
+        ) {
+            if !opened {
+                if !r.is_open(ui.app.MAIN) { return 2 }
+                host = r.window_handle(ui.app.MAIN)
+                opened = true
+            }
+            if poll_check(mut state, r.now_ns()) { r.invalidate(ui.app.MAIN) }
+            // While an answer is awaited the window wakes by itself to look for it.
+            r.set_idle_wait_ms(if state.checking { 250 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        }
         0
     }
 }

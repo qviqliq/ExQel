@@ -405,12 +405,95 @@ fn read_biff_sheet(data: [u8], recs: Vec<Rec>, first: u64, g: Globals, eight: bo
     }
 }
 
+/// Excel 2, 3 and 4: one sheet after another, values only (their formula tokens differ).
+fn read_early(data: [u8], recs: Vec<Rec>) -> Option<Book> {
+    let two = recs[0].kind == 0x09
+    let page: u64 = 1251
+    let tabs: Vec<Tab> = []
+    let tab = Tab.new("Лист1")
+    let named = ""
+    let filled = false
+    let waiting: Option<(u64, u64)> = .None
+    for rec in recs {
+        let kind = rec.kind
+        let at = rec.at
+        let r = u16_of(data, at)
+        let c = u16_of(data, at + 2)
+        // Excel 2 has three bytes of attributes before a value, later ones a two-byte style.
+        let from = at + (if two { 7 } else { 6 })
+        let value = ""
+        let is_text = false
+        if kind == 0x42 { page = u16_of(data, at) }
+        if kind == 0x8F && rec.len > 5 { named = early_text(data, at + 5, u8_of(data, at + 4), page) }
+        if kind == 0x0A && filled {
+            let full = std.mem.replace(mut tab, Tab.new("Лист${tabs.len() + 2}"))
+            tabs.push(move full)
+            filled = false
+        }
+        if two && kind == 0x02 {
+            value = "${u16_of(data, from)}"
+        } else if two && kind == 0x03 || !two && kind == 0x203 {
+            value = exact_text(f64_of(data, from))
+        } else if !two && kind == 0x27E {
+            value = exact_text(rk_of(data, from))
+        } else if two && kind == 0x04 {
+            value = early_text(data, from + 1, u8_of(data, from), page)
+            is_text = true
+        } else if !two && kind == 0x204 {
+            value = early_text(data, from + 2, u16_of(data, from), page)
+            is_text = true
+        } else if two && kind == 0x05 || !two && kind == 0x205 {
+            value = if u8_of(data, from + 1) != 0 { error_name(u8_of(data, from)) } else if u8_of(data, from) != 0 { "TRUE" } else { "FALSE" }
+        } else if kind == 0x06 || kind == 0x206 || kind == 0x406 {
+            if u16_of(data, from + 6) != 0xFFFF {
+                value = exact_text(f64_of(data, from))
+            } else if u8_of(data, from) == 0 {
+                waiting = .Some((r, c))
+                continue
+            }
+        } else if kind == 0x07 || kind == 0x207 {
+            if std.mem.replace(mut waiting, .None) is .Some(place) {
+                let text = if kind == 0x07 { early_text(data, at + 1, u8_of(data, at), page) } else { early_text(data, at + 2, u16_of(data, at), page) }
+                put_read(mut tab, place.0, place.1, "", text, true)
+                filled = true
+            }
+            continue
+        }
+        if !value.is_empty() {
+            if !named.is_empty() { tab.name = named.clone() }
+            put_read(mut tab, r, c, "", value, is_text)
+            filled = true
+        }
+    }
+    if filled || tabs.is_empty() { tabs.push(move tab) }
+    .Some(Book.from_tabs(move tabs))
+}
+
+/// Text of an old file, in the code page it names.
+fn early_text(data: [u8], at: u64, chars: u64, page: u64) -> str {
+    if at + chars > data.len() { return "" }
+    if page == 866 || page == 0x01FF { return from_cp866(data[at..at + chars]) }
+    if page == 1251 { return from_cp1251(data[at..at + chars]) }
+    let out = ""
+    for i in at..at + chars { out.push(std.text.from_scalar(data[i].to_u32())) }
+    move out
+}
+
 pub fn read_biff(data: [u8]) -> Option<Book> {
-    let stream = ole_workbook(data)?
+    let bare = data.len() > 4 && data[0] == 0x09
+    let stream: Vec<u8> = []
+    if bare {
+        push_all(mut stream, data)
+    } else {
+        stream = ole_workbook(data)?
+    }
     let bytes = stream.view_of()
-    if u16_of(bytes, 0) != 0x809 { return .None }
-    let eight = u16_of(bytes, 4) == 0x600
     let recs = records(bytes)
+    if recs.is_empty() { return .None }
+    let first_kind = u16_of(bytes, 0)
+    if first_kind == 0x09 || first_kind == 0x209 || first_kind == 0x409 { return read_early(bytes, recs) }
+    if first_kind != 0x809 { return .None }
+    let eight = u16_of(bytes, 4) == 0x600
     let g = globals(bytes, recs, eight)
     let tabs: Vec<Tab> = []
     for i in 0..g.starts.len() {

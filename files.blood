@@ -30,6 +30,8 @@ pub fn encode(b: Book, path: str) -> Option<Vec<u8>> {
     if ext == "TXT" { return .Some(bytes_of(write_txt(b))) }
     if ext == "PRN" { return .Some(bytes_of(write_prn(b))) }
     if is_ooxml(ext) { return write_xlsx(b, ext) }
+    if ext == "XLSB" { return write_xlsb(b) }
+    if ext == "XLS" || ext == "XLT" || ext == "XLA" { return write_xls(b) }
     if ext == "ODS" { return write_ods(b) }
     if ext == "XML" { return .Some(bytes_of(write_xml2003(b))) }
     if ext == "HTM" || ext == "HTML" { return .Some(bytes_of(write_html(b))) }
@@ -66,8 +68,9 @@ fn by_name(data: [u8], ext: str) -> Option<Book> {
     if ext == "TXT" { return .Some(book_of_rows(parse_tsv(decode_text(data)))) }
     if ext == "PRN" { return .Some(read_prn(decode_text(data))) }
     if ext == "XLSB" { return read_xlsb(data) }
-    if ext == "XLS" || ext == "XLT" || ext == "XLA" || ext == "XLW" || ext == "XLR" {
+    if ext == "XLS" || ext == "XLT" || ext == "XLA" || ext == "XLW" || ext == "XLR" || ext == "XLM" {
         if data.len() > 4 && data[0] == 0xD0 && data[1] == 0xCF { return read_biff(data) }
+        if is_bare_biff(data) { return read_biff(data) }
         // Many files named `.xls` are really web pages or XML.
         if data.len() > 2 && data[0] == 'P' && data[1] == 'K' { return read_xlsx(data) }
         return match read_xml2003(data) {
@@ -202,13 +205,19 @@ fn starts(data: [u8], mark: str) -> bool {
     true
 }
 
+/// A BIFF stream without a compound file round it, as Excel 2 to 4 wrote.
+fn is_bare_biff(data: [u8]) -> bool {
+    data.len() > 8 && data[0] == 0x09 && (data[1] == 0x00 || data[1] == 0x02 || data[1] == 0x04 || data[1] == 0x08)
+        && data[2] >= 4 && data[2] <= 16 && data[3] == 0
+}
+
 fn is_zip(data: [u8]) -> bool { starts(data, "PK") }
 
 fn is_ole(data: [u8]) -> bool { data.len() > 8 && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0 }
 
 /// Tells the format from the content.
 fn sniff(data: [u8]) -> Option<Book> {
-    if is_ole(data) { return read_biff(data) }
+    if is_ole(data) || is_bare_biff(data) { return read_biff(data) }
     if is_zip(data) {
         if read_xlsx(data) is .Some(book) { return .Some(move book) }
         if read_xlsb(data) is .Some(book) { return .Some(move book) }

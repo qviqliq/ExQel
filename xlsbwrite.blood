@@ -1,0 +1,314 @@
+namespace exqel
+
+// Writing .xlsb: an Office Open XML package whose parts are binary records.
+
+/// A record: its type in one or two bytes, its length in sevens of bits, its body.
+fn put(mut out: Vec<u8>, kind: u64, body: [u8]) {
+    if kind < 128 {
+        le(mut out, kind, 1)
+    } else {
+        le(mut out, (kind & 0x7F) | 0x80, 1)
+        le(mut out, kind >> 7, 1)
+    }
+    let left = body.len()
+    loop {
+        let low = left & 0x7F
+        left = left >> 7
+        le(mut out, if left > 0 { low | 0x80 } else { low }, 1)
+        if left == 0 { break }
+    }
+    append(mut out, body)
+}
+
+fn mark(mut out: Vec<u8>, kind: u64) { put(mut out, kind, []) }
+
+/// A record that is a list of 32-bit numbers.
+fn numbers(mut out: Vec<u8>, kind: u64, values: [u64]) {
+    let body: Vec<u8> = []
+    for i in 0..values.len() { le(mut body, values[i], 4) }
+    put(mut out, kind, body.view_of())
+}
+
+/// A colour: "automatic", or the RGB one given.
+fn color(mut body: Vec<u8>, rgb: Option<u32>) {
+    match rgb {
+        .Some(v) => {
+            body.push(5)
+            body.push(0)
+            le(mut body, 0, 2)
+            body.push(((v >> 16) & 255).to_u8())
+            body.push(((v >> 8) & 255).to_u8())
+            body.push((v & 255).to_u8())
+            body.push(255)
+        }
+        .None => le(mut body, 0, 8)
+    }
+}
+
+fn font(mut out: Vec<u8>, style: u32) {
+    let body: Vec<u8> = []
+    le(mut body, 220, 2)
+    le(mut body, if style & STRIKE != 0 { 8 } else { 0 }, 2)
+    le(mut body, if style & BOLD != 0 { 700 } else { 400 }, 2)
+    le(mut body, 0, 2)
+    body.push(if style & UNDERLINE != 0 { 1 } else { 0 })
+    body.push(2)
+    body.push(204)
+    body.push(0)
+    let ink = field(style, INK)
+    color(mut body, if ink > 0 { .Some(export_color(ink, true)) } else { .None })
+    body.push(0)
+    counted_text(mut body, "Calibri", 4, false)
+    put(mut out, 43, body.view_of())
+}
+
+fn fill(mut out: Vec<u8>, pattern: u64, rgb: Option<u32>) {
+    let body: Vec<u8> = []
+    le(mut body, pattern, 4)
+    color(mut body, rgb)
+    color(mut body, .None)
+    // No gradient: its kind, five numbers and a count of stops.
+    le(mut body, 0, 4)
+    for _ in 0..5 { le(mut body, 0, 8) }
+    le(mut body, 0, 4)
+    put(mut out, 45, body.view_of())
+}
+
+fn format_record(mut out: Vec<u8>, parent: u64, format: u64, font: u64, fill: u64, style: u32) {
+    let body: Vec<u8> = []
+    le(mut body, parent, 2)
+    le(mut body, format, 2)
+    le(mut body, font, 2)
+    le(mut body, fill, 2)
+    le(mut body, 0, 2)
+    body.push(0)
+    body.push(0)
+    // Horizontal alignment, text standing at the bottom, the cell locked.
+    body.push((0x10 | field(style, ALIGN)).to_u8())
+    body.push(0x10)
+    le(mut body, 0, 2)
+    put(mut out, 47, body.view_of())
+}
+
+fn styles_bin(used: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    mark(mut out, 278)
+    let coded: u64 = 0
+    for style in used {
+        if !code_of_style(style).is_empty() { coded += 1 }
+    }
+    if coded > 0 {
+        numbers(mut out, 615, [coded])
+        for i in 0..used.len() {
+            let code = code_of_style(used[i])
+            if !code.is_empty() {
+                let body: Vec<u8> = []
+                le(mut body, 164 + i, 2)
+                counted_text(mut body, code, 4, false)
+                put(mut out, 44, body.view_of())
+            }
+        }
+        mark(mut out, 616)
+    }
+    numbers(mut out, 611, [used.len() + 1])
+    font(mut out, 0)
+    for style in used { font(mut out, style) }
+    mark(mut out, 612)
+    let filled: u64 = 2
+    for style in used {
+        if field(style, FILL) > 0 { filled += 1 }
+    }
+    numbers(mut out, 603, [filled])
+    fill(mut out, 0, .None)
+    fill(mut out, 17, .None)
+    for style in used {
+        if field(style, FILL) > 0 { fill(mut out, 1, .Some(export_color(field(style, FILL), false))) }
+    }
+    mark(mut out, 604)
+    numbers(mut out, 613, [1])
+    let border: Vec<u8> = []
+    le(mut border, 0, 51)
+    put(mut out, 46, border.view_of())
+    mark(mut out, 614)
+    numbers(mut out, 626, [1])
+    format_record(mut out, 0xFFFF, 0, 0, 0, 0)
+    mark(mut out, 627)
+    numbers(mut out, 617, [used.len() + 1])
+    format_record(mut out, 0, 0, 0, 0, 0)
+    let next_fill: u64 = 2
+    for i in 0..used.len() {
+        let style = used[i]
+        let filling: u64 = 0
+        if field(style, FILL) > 0 {
+            filling = next_fill
+            next_fill += 1
+        }
+        let format: u64 = if code_of_style(style).is_empty() { 0 } else { 164 + i }
+        format_record(mut out, 0, format, i + 1, filling, style)
+    }
+    mark(mut out, 618)
+    numbers(mut out, 619, [1])
+    let normal: Vec<u8> = []
+    le(mut normal, 0, 4)
+    le(mut normal, 1, 2)
+    le(mut normal, 0, 2)
+    counted_text(mut normal, "Normal", 4, false)
+    put(mut out, 48, normal.view_of())
+    mark(mut out, 620)
+    mark(mut out, 279)
+    move out
+}
+
+fn sheet_bin(b: Book, tab: u64, mut k: Calc, mut used: Vec<u32>, mut index: Map<u32, u64>) -> Vec<u8> {
+    let ids = ids_of(b, tab)
+    let (rows, cols) = used_of(ids)
+    let out: Vec<u8> = []
+    mark(mut out, 129)
+    numbers(mut out, 148, [0, if rows > 0 { rows - 1 } else { 0 }, 0, if cols > 0 { cols - 1 } else { 0 }])
+    let widths: Vec<u8> = []
+    for c in 0..COLS {
+        let width = width_in(b, tab, c)
+        if width != DEFAULT_WIDTH {
+            let body: Vec<u8> = []
+            le(mut body, c, 4)
+            le(mut body, c, 4)
+            le(mut body, (width.to_u64() * 256 + 6) / 7, 4)
+            le(mut body, 0, 4)
+            le(mut body, 2, 2)
+            put(mut widths, 60, body.view_of())
+        }
+    }
+    if !widths.is_empty() {
+        mark(mut out, 390)
+        append(mut out, widths.view_of())
+        mark(mut out, 391)
+    }
+    mark(mut out, 145)
+    let row: u64 = ROWS
+    for id in ids {
+        let r = id / COLS
+        let c = id % COLS
+        if r != row {
+            row = r
+            let head: Vec<u8> = []
+            le(mut head, r, 4)
+            le(mut head, 0, 4)
+            le(mut head, 300, 2)
+            le(mut head, 0, 3)
+            le(mut head, 1, 4)
+            le(mut head, 0, 4)
+            le(mut head, if cols > 0 { cols - 1 } else { 0 }, 4)
+            put(mut out, 0, head.view_of())
+        }
+        let style = style_of(b, tab, r, c)
+        if style != 0 && !index.contains(style) {
+            used.push(style)
+            index.insert(style, used.len())
+        }
+        let body: Vec<u8> = []
+        le(mut body, c, 4)
+        le(mut body, if style != 0 { index.get_cloned(style) ?? 0 } else { 0 }, 4)
+        let raw = raw_of(b, tab, r, c)
+        if raw.is_empty() {
+            put(mut out, 1, body.view_of())
+            continue
+        }
+        let formula = raw.starts_with("=")
+        let value = if formula { k.value(b, tab, r, c) } else { literal(raw) }
+        let tokens: Option<Vec<u8>> = if formula { formula_tokens(foreign_formula(raw[1..raw.len()]), b, true) } else { .None }
+        let kind: u64 = match value {
+            .Num(x) => {
+                le_f64(mut body, x)
+                5
+            }
+            .Err(f) => {
+                le(mut body, error_code(f), 1)
+                3
+            }
+            other => {
+                counted_text(mut body, other.show(), 4, false)
+                6
+            }
+        }
+        if tokens is .Some(found) {
+            // The formula records are numbered in the order text, number, boolean, error.
+            le(mut body, 0, 2)
+            le(mut body, found.len(), 4)
+            append(mut body, found.view_of())
+            le(mut body, 0, 4)
+            put(mut out, if kind == 5 { 9 } else if kind == 3 { 11 } else { 8 }, body.view_of())
+        } else {
+            put(mut out, kind, body.view_of())
+        }
+    }
+    mark(mut out, 146)
+    mark(mut out, 130)
+    move out
+}
+
+fn add_bytes(mut a: zip.Archive, path: str, data: [u8]) -> bool {
+    let done = try a.put(path, data, .Deflated)
+    done.is_ok()
+}
+
+fn add_text(mut a: zip.Archive, path: str, text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    add_bytes(mut a, path, bytes.view_of())
+}
+
+pub fn write_xlsb(b: Book) -> Option<Vec<u8>> {
+    let a = zip.Archive.new()
+    let k = Calc.new()
+    let used: Vec<u32> = []
+    let index: Map<u32, u64> = Map.new()
+    let ok = true
+    let rels = ""
+    let types = ""
+    let book: Vec<u8> = []
+    mark(mut book, 131)
+    mark(mut book, 135)
+    let view: Vec<u8> = []
+    for v in [0u64, 0, 16384, 8192, 600, 0, b.at] { le(mut view, v, 4) }
+    view.push(0x78)
+    put(mut book, 158, view.view_of())
+    mark(mut book, 136)
+    mark(mut book, 143)
+    for i in tab_indices(b) {
+        let n = i + 1
+        let part = sheet_bin(b, i, mut k, mut used, mut index)
+        ok = add_bytes(mut a, "xl/worksheets/sheet$n.bin", part.view_of()) && ok
+        let body: Vec<u8> = []
+        le(mut body, 0, 4)
+        le(mut body, n, 4)
+        counted_text(mut body, "rId$n", 4, false)
+        counted_text(mut body, b.name_of(i), 4, false)
+        put(mut book, 156, body.view_of())
+        rels.push("<Relationship Id=\"rId$n\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet$n.bin\"/>")
+        types.push("<Override PartName=\"/xl/worksheets/sheet$n.bin\" ContentType=\"application/vnd.ms-excel.worksheet\"/>")
+    }
+    mark(mut book, 144)
+    // Where a reference to another sheet points: number `i` is sheet `i` of this book.
+    mark(mut book, 353)
+    mark(mut book, 357)
+    let externs: Vec<u8> = []
+    le(mut externs, b.count(), 4)
+    for i in 0..b.count() {
+        le(mut externs, 0, 4)
+        le(mut externs, i, 4)
+        le(mut externs, i, 4)
+    }
+    put(mut book, 362, externs.view_of())
+    mark(mut book, 354)
+    mark(mut book, 132)
+    rels.push("<Relationship Id=\"rId${b.count() + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.bin\"/>")
+    let head = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+    let package = "http://schemas.openxmlformats.org/package/2006"
+    ok = add_text(mut a, "[Content_Types].xml", "$head<Types xmlns=\"$package/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"bin\" ContentType=\"application/vnd.ms-excel.sheet.binary.macroEnabled.main\"/><Override PartName=\"/xl/styles.bin\" ContentType=\"application/vnd.ms-excel.styles\"/>$types</Types>") && ok
+    ok = add_text(mut a, "_rels/.rels", "$head<Relationships xmlns=\"$package/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.bin\"/></Relationships>") && ok
+    ok = add_bytes(mut a, "xl/workbook.bin", book.view_of()) && ok
+    ok = add_text(mut a, "xl/_rels/workbook.bin.rels", "$head<Relationships xmlns=\"$package/relationships\">$rels</Relationships>") && ok
+    let styles = styles_bin(used)
+    ok = add_bytes(mut a, "xl/styles.bin", styles.view_of()) && ok
+    if !ok { return .None }
+    .Some(a.to_bytes())
+}

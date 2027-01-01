@@ -1,0 +1,399 @@
+namespace exqel
+
+// Writing .xls .xlt .xla: BIFF8 records in a compound file.
+
+/// The largest record body; longer data goes on in `CONTINUE` records.
+const BODY_LIMIT: u64 = 8224
+
+fn record(mut out: Vec<u8>, kind: u64, body: [u8]) {
+    le(mut out, kind, 2)
+    le(mut out, body.len(), 2)
+    append(mut out, body)
+}
+
+fn small(mut out: Vec<u8>, kind: u64, value: u64) {
+    let body: Vec<u8> = []
+    le(mut body, value, 2)
+    record(mut out, kind, body.view_of())
+}
+
+fn bof(mut out: Vec<u8>, kind: u64) {
+    let body: Vec<u8> = []
+    for v in [0x0600u64, kind, 0x0DBB, 0x07CC] { le(mut body, v, 2) }
+    le(mut body, 0x41, 4)
+    le(mut body, 0x06, 4)
+    record(mut out, 0x809, body.view_of())
+}
+
+/// The standard palette with the colours of cells written over its chart entries.
+fn palette_record(mut out: Vec<u8>) {
+    let body: Vec<u8> = []
+    le(mut body, 56, 2)
+    for i in 0..56u64 {
+        let rgb: u32 = if i >= 17 && i <= 31 {
+            export_color((i - 16).to_u32(), true)
+        } else if i >= 33 && i <= 47 {
+            export_color((i - 32).to_u32(), false)
+        } else {
+            match palette_color(i + 8, []) { .Some(c) => c, .None => 0 }
+        }
+        body.push(((rgb >> 16) & 255).to_u8())
+        body.push(((rgb >> 8) & 255).to_u8())
+        body.push((rgb & 255).to_u8())
+        body.push(0)
+    }
+    record(mut out, 0x92, body.view_of())
+}
+
+fn font_record(mut out: Vec<u8>, style: u32) {
+    let body: Vec<u8> = []
+    le(mut body, 220, 2)
+    le(mut body, if style & STRIKE != 0 { 8 } else { 0 }, 2)
+    let ink = field(style, INK)
+    le(mut body, if ink > 0 { 24 + ink.to_u64() } else { 0x7FFF }, 2)
+    le(mut body, if style & BOLD != 0 { 700 } else { 400 }, 2)
+    le(mut body, 0, 2)
+    body.push(if style & UNDERLINE != 0 { 1 } else { 0 })
+    // Family, character set, a reserved byte, then the name with a one-byte length.
+    body.push(2)
+    body.push(204)
+    body.push(0)
+    counted_text(mut body, "Calibri", 1, true)
+    record(mut out, 0x31, body.view_of())
+}
+
+fn xf_record(mut out: Vec<u8>, font: u64, format: u64, style: u32, parent: bool) {
+    let body: Vec<u8> = []
+    le(mut body, font, 2)
+    le(mut body, format, 2)
+    le(mut body, if parent { 0xFFF5 } else { 0x0001 }, 2)
+    // Horizontal alignment, and text standing at the bottom.
+    body.push((0x20 | field(style, ALIGN)).to_u8())
+    body.push(0)
+    body.push(0)
+    body.push(if parent { 0 } else { 0x7C })
+    le(mut body, 0, 4)
+    let fill = field(style, FILL).to_u64()
+    le(mut body, if fill > 0 { 1 << 26 } else { 0 }, 4)
+    le(mut body, (if fill > 0 { 40 + fill } else { 64 }) | (65 << 7), 2)
+    record(mut out, 0xE0, body.view_of())
+}
+
+/// The shared strings, split over `CONTINUE` records. A string's head is never cut; its
+/// characters may be, and then the next record repeats the flags byte.
+fn string_table(mut out: Vec<u8>, strings: Vec<str>, total: u64) {
+    let body: Vec<u8> = []
+    le(mut body, total, 4)
+    le(mut body, strings.len(), 4)
+    let kind: u64 = 0xFC
+    for text in strings {
+        let units = utf16_units(text)
+        if body.len() + 5 > BODY_LIMIT {
+            record(mut out, kind, body.view_of())
+            kind = 0x3C
+            body = []
+        }
+        le(mut body, units.len(), 2)
+        body.push(1)
+        for u in units {
+            if body.len() + 2 > BODY_LIMIT {
+                record(mut out, kind, body.view_of())
+                kind = 0x3C
+                body = []
+                body.push(1)
+            }
+            le(mut body, u, 2)
+        }
+    }
+    record(mut out, kind, body.view_of())
+}
+
+/// What the sheets collect for the globals.
+struct Shared {
+    styles: Vec<u32>
+    style_at: Map<u32, u64>
+    strings: Vec<str>
+    string_at: Map<str, u64>
+    uses: u64 = 0
+}
+
+fn Shared.xf(mut s: Shared, style: u32) -> u64 {
+    if style == 0 { return 15 }
+    if !s.style_at.contains(style) {
+        s.style_at.insert(style, 16 + s.styles.len())
+        s.styles.push(style)
+    }
+    s.style_at.get_cloned(style) ?? 15
+}
+
+fn Shared.string(mut s: Shared, text: str) -> u64 {
+    s.uses += 1
+    if !s.string_at.contains(text) {
+        s.string_at.insert(text.clone(), s.strings.len())
+        s.strings.push(text.clone())
+    }
+    s.string_at.get_cloned(text) ?? 0
+}
+
+fn cell_head(r: u64, c: u64, xf: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    le(mut out, r, 2)
+    le(mut out, c, 2)
+    le(mut out, xf, 2)
+    move out
+}
+
+/// The eight bytes of a formula result that is not a number.
+fn special_result(mut out: Vec<u8>, kind: u8, value: u64) {
+    out.push(kind)
+    out.push(0)
+    le(mut out, value, 1)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    le(mut out, 0xFFFF, 2)
+}
+
+fn formula_record(mut out: Vec<u8>, move head: Vec<u8>, value: Value, tokens: Vec<u8>) {
+    let body = move head
+    let text: Option<str> = .None
+    match value {
+        .Num(x) => le_f64(mut body, x)
+        .Text(t) => {
+            special_result(mut body, 0, 0)
+            text = .Some(t.clone())
+        }
+        .Err(f) => special_result(mut body, 2, error_code(f))
+        .Empty => le_f64(mut body, 0.0)
+    }
+    le(mut body, 0, 2)
+    le(mut body, 0, 4)
+    le(mut body, tokens.len(), 2)
+    append(mut body, tokens.view_of())
+    record(mut out, 0x06, body.view_of())
+    if text is .Some(t) {
+        let after: Vec<u8> = []
+        counted_text(mut after, t, 2, true)
+        record(mut out, 0x207, after.view_of())
+    }
+}
+
+fn sheet_stream(b: Book, tab: u64, mut k: Calc, mut shared: Shared) -> Option<Vec<u8>> {
+    let ids = ids_of(b, tab)
+    let (rows, cols) = used_of(ids)
+    // The old format ends at row 65 536 and column IV; saving must not drop cells silently.
+    if rows > 65536 || cols > 256 { return .None }
+    let out: Vec<u8> = []
+    bof(mut out, 0x0010)
+    for c in 0..256u64 {
+        let width = width_in(b, tab, c)
+        if width != DEFAULT_WIDTH {
+            let body: Vec<u8> = []
+            le(mut body, c, 2)
+            le(mut body, c, 2)
+            le(mut body, (width.to_u64() * 256 + 6) / 7, 2)
+            le(mut body, 15, 2)
+            le(mut body, 2, 4)
+            record(mut out, 0x7D, body.view_of())
+        }
+    }
+    let size: Vec<u8> = []
+    le(mut size, 0, 4)
+    le(mut size, rows, 4)
+    le(mut size, 0, 2)
+    le(mut size, cols, 2)
+    le(mut size, 0, 2)
+    record(mut out, 0x200, size.view_of())
+    for id in ids {
+        let r = id / COLS
+        let c = id % COLS
+        let style = style_of(b, tab, r, c)
+        let head = cell_head(r, c, shared.xf(style))
+        let raw = raw_of(b, tab, r, c)
+        if raw.is_empty() {
+            record(mut out, 0x201, head.view_of())
+            continue
+        }
+        if raw.starts_with("=") {
+            let value = k.value(b, tab, r, c)
+            if formula_tokens(foreign_formula(raw[1..raw.len()]), b, false) is .Some(tokens) {
+                formula_record(mut out, move head, value, tokens)
+                continue
+            }
+            // No tokens for this formula: keep what it shows.
+            if value is .Num(x) {
+                le_f64(mut head, x)
+                record(mut out, 0x203, head.view_of())
+            } else {
+                le(mut head, shared.string(value.show()), 4)
+                record(mut out, 0xFD, head.view_of())
+            }
+            continue
+        }
+        match literal(raw) {
+            .Num(x) => {
+                le_f64(mut head, x)
+                record(mut out, 0x203, head.view_of())
+            }
+            other => {
+                le(mut head, shared.string(other.show()), 4)
+                record(mut out, 0xFD, head.view_of())
+            }
+        }
+    }
+    let window: Vec<u8> = []
+    le(mut window, if tab == b.at { 0x06B6 } else { 0x00B6 }, 2)
+    le(mut window, 0, 2)
+    le(mut window, 0, 2)
+    le(mut window, 64, 4)
+    le(mut window, 0, 8)
+    record(mut out, 0x23E, window.view_of())
+    record(mut out, 0x0A, [])
+    .Some(move out)
+}
+
+/// The globals up to and including `EOF`; `starts` says where each sheet's stream will begin.
+fn global_stream(b: Book, shared: Shared, starts: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bof(mut out, 0x0005)
+    small(mut out, 0x42, 1200)
+    let window: Vec<u8> = []
+    for v in [0u64, 0, 0x4000, 0x2000, 0x38, b.at, 0, 1, 600] { le(mut window, v, 2) }
+    record(mut out, 0x3D, window.view_of())
+    small(mut out, 0x22, 0)
+    // Font number 4 does not exist, so the font of style `i` is number `5 + i`.
+    for _ in 0..4 { font_record(mut out, 0) }
+    for style in shared.styles { font_record(mut out, style) }
+    for i in 0..shared.styles.len() {
+        let code = code_of_style(shared.styles[i])
+        if !code.is_empty() {
+            let body: Vec<u8> = []
+            le(mut body, 164 + i, 2)
+            counted_text(mut body, code, 2, true)
+            record(mut out, 0x41E, body.view_of())
+        }
+    }
+    for _ in 0..15 { xf_record(mut out, 0, 0, 0, true) }
+    xf_record(mut out, 0, 0, 0, false)
+    for i in 0..shared.styles.len() {
+        let style = shared.styles[i]
+        let format: u64 = if code_of_style(style).is_empty() { 0 } else { 164 + i }
+        xf_record(mut out, 5 + i, format, style, false)
+    }
+    let normal: Vec<u8> = [0x00, 0x80, 0x00, 0xFF]
+    record(mut out, 0x293, normal.view_of())
+    palette_record(mut out)
+    for i in 0..b.count() {
+        let body: Vec<u8> = []
+        le(mut body, starts[i], 4)
+        le(mut body, 0, 2)
+        counted_text(mut body, b.name_of(i), 1, true)
+        record(mut out, 0x85, body.view_of())
+    }
+    // Where a reference to another sheet points: number `i` is sheet `i` of this book.
+    let own: Vec<u8> = []
+    le(mut own, b.count(), 2)
+    le(mut own, 0x0401, 2)
+    record(mut out, 0x1AE, own.view_of())
+    let externs: Vec<u8> = []
+    le(mut externs, b.count(), 2)
+    for i in 0..b.count() {
+        le(mut externs, 0, 2)
+        le(mut externs, i, 2)
+        le(mut externs, i, 2)
+    }
+    record(mut out, 0x17, externs.view_of())
+    string_table(mut out, shared.strings, shared.uses)
+    record(mut out, 0x0A, [])
+    move out
+}
+
+const FREE: u64 = 0xFFFFFFFF
+const END: u64 = 0xFFFFFFFE
+
+fn directory_entry(mut out: Vec<u8>, name: str, kind: u64, child: u64, start: u64, size: u64) {
+    let units = utf16_units(name)
+    for i in 0..32u64 { le(mut out, if i < units.len() { units[i] } else { 0 }, 2) }
+    le(mut out, if units.is_empty() { 0 } else { (units.len() + 1) * 2 }, 2)
+    le(mut out, kind, 1)
+    // Black node, no siblings.
+    le(mut out, 1, 1)
+    le(mut out, FREE, 4)
+    le(mut out, FREE, 4)
+    le(mut out, child, 4)
+    for _ in 0..9 { le(mut out, 0, 4) }
+    le(mut out, start, 4)
+    le(mut out, size, 8)
+}
+
+/// A compound file holding one stream named `Workbook`.
+fn compound_file(move stream: Vec<u8>) -> Option<Vec<u8>> {
+    // A stream under 4096 bytes would have to live in the mini stream.
+    while stream.len() < 4096 || stream.len() % 512 != 0 { stream.push(0) }
+    let body = stream.len() / 512
+    let tables: u64 = 1
+    while tables * 128 < body + 1 + tables { tables += 1 }
+    // More would need a second level of tables: about seven megabytes.
+    if tables > 109 { return .None }
+    let directory = body
+    let first_table = body + 1
+    let out: Vec<u8> = []
+    for v in [0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] { out.push(v) }
+    le(mut out, 0, 16)
+    le(mut out, 0x3E, 2)
+    le(mut out, 3, 2)
+    le(mut out, 0xFFFE, 2)
+    le(mut out, 9, 2)
+    le(mut out, 6, 2)
+    le(mut out, 0, 6)
+    le(mut out, 0, 4)
+    le(mut out, tables, 4)
+    le(mut out, directory, 4)
+    le(mut out, 0, 4)
+    le(mut out, 4096, 4)
+    le(mut out, END, 4)
+    le(mut out, 0, 4)
+    le(mut out, END, 4)
+    le(mut out, 0, 4)
+    for i in 0..109u64 { le(mut out, if i < tables { first_table + i } else { FREE }, 4) }
+    append(mut out, stream.view_of())
+    directory_entry(mut out, "Root Entry", 5, 1, END, 0)
+    directory_entry(mut out, "Workbook", 2, FREE, 0, stream.len())
+    for _ in 0..2 { directory_entry(mut out, "", 0, FREE, 0, 0) }
+    for i in 0..tables * 128 {
+        let next: u64 = if i + 1 < body {
+            i + 1
+        } else if i + 1 == body || i == directory {
+            END
+        } else if i < first_table + tables {
+            0xFFFFFFFD
+        } else {
+            FREE
+        }
+        le(mut out, next, 4)
+    }
+    .Some(move out)
+}
+
+pub fn write_xls(b: Book) -> Option<Vec<u8>> {
+    let shared = Shared { styles: [], style_at: Map.new(), strings: [], string_at: Map.new() }
+    let k = Calc.new()
+    let sheets: Vec<Vec<u8>> = []
+    for i in tab_indices(b) {
+        let stream = sheet_stream(b, i, mut k, mut shared)?
+        sheets.push(move stream)
+    }
+    // The positions take four bytes whatever their value, so a first pass gives the length.
+    let zeros: Vec<u64> = []
+    for _ in 0..b.count() { zeros.push(0) }
+    let length = global_stream(b, shared, zeros).len()
+    let starts: Vec<u64> = []
+    let at = length
+    for i in 0..sheets.len() {
+        starts.push(at)
+        at += sheets[i].len()
+    }
+    let stream = global_stream(b, shared, starts)
+    for i in 0..sheets.len() { append(mut stream, sheets[i].view_of()) }
+    compound_file(move stream)
+}
