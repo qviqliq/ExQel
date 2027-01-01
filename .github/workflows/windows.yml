@@ -56,3 +56,11 @@ jobs:
           Start-Sleep 15
           if ($p.HasExited) { "window: process ended, exit $($p.ExitCode)" } else { $p.Refresh(); "window: running, title '$($p.MainWindowTitle)'"; Stop-Process -Id $p.Id }
           Get-Content err.txt, out.txt
+      - name: Проверка файла диагностики
+        if: always()
+        shell: pwsh
+        run: |
+          Copy-Item tools\exqel-check.bat dist\
+          $env:EXQEL_CHECK_QUIET = '1'
+          cmd /c dist\exqel-check.bat
+          Get-Process ExQel -ErrorAction SilentlyContinue | Stop-Process
